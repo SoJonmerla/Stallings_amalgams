@@ -1,7 +1,7 @@
 from __future__ import annotations
 from stallings_amalgams.words import inverse_label, inverse_word, tree_word
 from collections import deque
-
+import networkx as nx
 
 import numpy as np
 import copy
@@ -966,6 +966,24 @@ class Graph:
             pu = tree_word(u,parent,parent_label)
             gen_set.append(pv + [label] + inverse_word(pu))
         return gen_set
+    
+    def to_networkx(self):
+        G= nx.MultiDiGraph()
+        G.add_nodes_from(range(self.n_verts))
+        # Add one directed edge for each positive label.
+        pos_edges = []
+        for label in self.mat:
+            if label.endswith("^-1"):
+                continue
+            
+            for origin, row in enumerate(self.mat[label]):
+                for end in np.nonzero(row)[0]:
+                    pos_edges.append(
+                        (origin, end, {"label": label})
+                    )
+            
+        G.add_edges_from(pos_edges)
+        return G
 
 
 def product_graph(G1: Graph, G2: Graph) -> Graph:
@@ -1032,5 +1050,7 @@ def product_graph(G1: Graph, G2: Graph) -> Graph:
     )
 
     return prod
+
+
 
 
