@@ -2,12 +2,54 @@ from __future__ import annotations
 from stallings_amalgams.words import inverse_label, inverse_word, tree_word
 from collections import deque
 import networkx as nx
-
+from typing import Protocol
 import numpy as np
 import copy
 import networkx as nx
 
 # ======================================================================================================================
+
+class GraphObserver(Protocol):
+    """
+    Optional observer for changes to a Graph.
+
+    Graph itself knows nothing about what the observer does.
+    A Manim visualizer can implement these hooks to animate changes.
+    """
+
+    def before_add_edge(
+        self,
+        graph: "Graph",
+        u: int,
+        v: int,
+        label: str,
+    ) -> None:
+        ...
+
+    def after_add_edge(
+        self,
+        graph: "Graph",
+        u: int,
+        v: int,
+        label: str,
+        new_vertex: bool,
+    ) -> None:
+        ...
+
+    def before_glue(
+        self,
+        graph: "Graph",
+        vertices: tuple[int, ...],
+    ) -> None:
+        ...
+
+    def after_glue(
+        self,
+        graph: "Graph",
+        vertices: tuple[int, ...],
+    ) -> None:
+        ...
+
 
 class Graph:
     def __init__(
@@ -15,6 +57,7 @@ class Graph:
         labels: list[str] | set[str],
         G: np.ndarray | None = None,
         basepoint: int = 0,
+        observer: GraphObserver | None = None
     ) -> None:
         """
         Initialize a finite directed labelled graph.
@@ -27,19 +70,23 @@ class Graph:
         ----------
         labels : list[str] | set[str]
         Edge labels used in the graph. A corresponding inverse label
-        of the form ``"label^-1"`` is added automatically when it is
+        of the form "label^-1" is added automatically when it is
         not already present.
 
+
         G : numpy.ndarray, optional
-        A predefined labelled incidence matrix. The entry ``G[i][j]``
+        A predefined labelled incidence matrix. The entry `G[i][j]`
         should contain the labels of the directed edges from vertex
-        ``i`` to vertex ``j``.
+        `i` to vertex `j`.
 
         If omitted, the graph is initialized with one vertex and no
         edges.
 
         basepoint : int, default=0
         Index of the distinguished basepoint vertex.
+
+        observer : GraphObserver, optional
+        An optional observer that is notified of changes to the graph.
 
         Raises
         ------
@@ -78,11 +125,24 @@ class Graph:
         self.mat = self.initialize(self.n_verts, self.labels)  # Incidence matrices for each label
         
         self.basepoint = basepoint
-        
+
+        self.observer = observer
+
         if G is not None:  # Matrices already given
             self.predefined(G)
             
-            
+    def _notify(self, method: str, *args, **kwargs) -> None:
+        """
+        Call an observer hook if an observer is installed and implements it.
+        """
+        if self.observer is None:
+            return
+
+        callback = getattr(self.observer, method, None)
+
+        if callback is not None:
+            callback(self, *args, **kwargs)
+
     def initialize(self, n_verts, labels):
         """
         Initialize the dictionary representing edge relations between vertices.
@@ -195,6 +255,12 @@ class Graph:
         an inverse edge labelled ``x^-1`` is also added from ``vert_end`` to
         ``vert_ini``.
         """
+        self._notify(
+            "before_add_edge",
+            vert_ini,
+            vert_end,
+            label,
+        )
         inverse=label[:-3] if label[-3:]=="^-1" else label + "^-1"
         n_new=0
         if vert_ini ==-1:
@@ -217,6 +283,15 @@ class Graph:
         
         self.mat[label][vert_ini,  vert_end]|= 1
         self.mat[inverse][vert_end,vert_ini]|=1
+
+        self._notify(
+            "after_add_edge",
+            vert_ini,
+            vert_end,
+            label,
+            n_new > 0,
+        )
+
     def remove_vertex(self, vertex: int) -> None:
         """
         Remove a vertex and all edges incident to it.
@@ -354,6 +429,11 @@ class Graph:
         to account for deleted vertices with smaller indices.
         """
         vertices = sorted(set(vertices))
+        vertices_snapshot = list(vertices)
+        self._notify(
+                    "before_glue",
+                    vertices_snapshot,
+        )
     
         if len(vertices) <= 1:
             return
@@ -396,7 +476,11 @@ class Graph:
     
         self.n_verts -= len(removed_vertices)
         self.basepoint = new_basepoint
-        
+        # Notification
+        self._notify(
+            "after_glue",
+            vertices_snapshot,
+        )
         
     def glue_pairs(self,pairs: list[list[int,int]]) -> None:
         """
