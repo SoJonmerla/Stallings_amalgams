@@ -51,7 +51,7 @@ class IncrementalLayout:
     def __init__(self, edge_length: float = 1.0):
         self.edge_length = edge_length
         self.positions: dict[int, np.ndarray] = {}
-        self._angle_slots: dict[int, list[float]] = {}
+        self._neighbour_angles: dict[int, list[float]] = {}
 
     # -- queries ---------------------------------------------------------
     def get(self, v: int) -> np.ndarray:
@@ -72,13 +72,13 @@ class IncrementalLayout:
         theta = self._choose_angle(parent)
         offset = self.edge_length * np.array([np.cos(theta), np.sin(theta), 0.0])
         self.positions[v] = p + offset
-        self._angle_slots.setdefault(parent, []).append(theta)
-        self._angle_slots.setdefault(v, []).append((theta + np.pi) % (2 * np.pi))
+        self._neighbour_angles.setdefault(parent, []).append(theta)
+        self._neighbour_angles.setdefault(v, []).append((theta + np.pi) % (2 * np.pi))
 
         return self.positions[v]
 
     def _choose_angle(self, parent: int) -> float:
-        used = sorted(self._angle_slots.get(parent, []))
+        used = sorted(self._neighbour_angles.get(parent, []))
         if not used:
             return 0.0
         if len(used) == 1:
@@ -96,14 +96,18 @@ class IncrementalLayout:
         return (a + diff / 2) % (2 * np.pi)
 
     def merge(self, keep: int, drop: int, at: np.ndarray | None = None) -> None:
-        """Handle the removal of ``drop`` (its content went to ``keep``)."""
+        """
+        Remove drop from the layout.
+        
+        Neighbour-angle caches are invalidated rather than combined because
+        the merge changes positions and incidence.
+        """
         if at is not None:
             self.positions[keep] = np.array(at, dtype=float)
+
         self.positions.pop(drop, None)
-        # merge angle slots too
-        self._angle_slots.setdefault(keep, []).extend(
-            self._angle_slots.pop(drop, [])
-        )
+        self._neighbour_angles.pop(keep, None)
+        self._neighbour_angles.pop(drop, None)
 
     def renumber_after_removal(self, removed: int) -> None:
         """After glue removes index ``removed``, shift positions > removed down by 1."""
@@ -115,11 +119,32 @@ class IncrementalLayout:
         self.positions = new_positions
 
         new_slots = {}
-        for v, slots in self._angle_slots.items():
+        for v, slots in self._neighbour_angles.items():
             if v == removed:
                 continue
             new_slots[v - 1 if v > removed else v] = slots
-        self._angle_slots = new_slots
+        self._neighbour_angles = new_slots
+
+    def clear_neighbour_angles(self, vertices: set[int] | None = None) -> None:
+        """
+        Clear cached neighbour directions.
+
+        If vertices is None, clear the entire cache.
+        """
+        if vertices is None:
+            self._neighbour_angles.clear()
+            return
+
+        for vertex in vertices:
+            self._neighbour_angles.pop(vertex, None)
+
+
+    def set_neighbour_angles(
+        self,
+        vertex: int,
+        angles: list[float],
+    ) -> None:
+        self._neighbour_angles[vertex] = angles
 
 
 # ---------------------------------------------------------------------------
@@ -155,7 +180,7 @@ class LiveGraphEngine:
         fold_color=ORANGE,
         phase_hold_time: float = 1.8,
         phase_fade_time: float = 0.25,
-        fold_rotate_time_factor: float = 2.4,
+        fold_rotate_time_factor: float = 4,
     ):
         self.scene = scene
         self.graph = graph
@@ -186,7 +211,6 @@ class LiveGraphEngine:
     def install(self) -> None:
         """Draw the current graph without animation, using Kamada–Kawai layout."""
         self._layout_with_kk()
-        self._rebuild_angle_slots()
 
         vgroup = VGroup()
         for v in range(self.graph.n_verts):
@@ -212,6 +236,9 @@ class LiveGraphEngine:
                     self.edges[key] = edge
                     self.edge_curvatures[key] = rad
                     vgroup.add(edge)
+        self._refresh_neighbour_angles(
+            set(range(self.graph.n_verts))
+        )
 
         self.scene.add(vgroup)
 
@@ -269,11 +296,68 @@ class LiveGraphEngine:
                     float(np.arctan2(d[1], d[0]))
                 )
 
+    
+    def _refresh_neighbour_angles(
+        self,
+        vertices: set[int],
+    ) -> None:
+        """
+        Recompute chord directions used for incremental vertex placement
+        only at the specified vertices.
+
+        Curvature does not affect these directions. Parallel edges between
+        the same two vertices occupy the same neighbour direction, so their
+        angle is stored only once.
+        """
+        for vertex in vertices:
+            if not self.layout.has(vertex):
+                continue
+
+            p_vertex = self.layout.get(vertex)
+            angles: list[float] = []
+            seen_neighbours: set[int] = set()
+
+            for u, v, _ in self._incident_edge_keys(vertex):
+                if u == v:
+                    # A loop does not point towards a distinct neighbouring
+                    # vertex, so it does not reserve a placement direction.
+                    continue
+
+                neighbour = v if u == vertex else u
+
+                if neighbour in seen_neighbours:
+                    continue
+
+                if not self.layout.has(neighbour):
+                    continue
+
+                delta = self.layout.get(neighbour) - p_vertex
+
+                if np.linalg.norm(delta[:2]) < 1e-9:
+                    continue
+
+                angles.append(
+                    float(np.arctan2(delta[1], delta[0]))
+                    % (2 * np.pi)
+                )
+                seen_neighbours.add(neighbour)
+
+            self.layout.set_neighbour_angles(vertex, angles)
+    
+    
+    def _incident_edge_keys(self, vertex: int) -> set:
+        """Return every displayed edge incident to vertex."""
+        return {
+            key
+            for key in self.edges
+            if key[0] == vertex or key[1] == vertex
+        }
+
     def _compute_edge_curvatures(
-    self,
-    angle_tolerance: float = 0.20,     # ~11 degrees
-    curve_step: float = 0.18,          # Manim "rad" per offset unit
-) -> dict[tuple, float]:
+        self,
+        angle_tolerance: float = 0.20,     # ~11 degrees
+        curve_step: float = 0.18,          # Manim "rad" per offset unit
+    ) -> dict[tuple, float]:
         """
         Return { (u, v, label): rad } for every positive-label edge.
 
@@ -404,8 +488,10 @@ class LiveGraphEngine:
         if length < 1e-9:
             return None
         dir_ = d / length
-        start = p_u + dir_ * self.vertex_radius
-        end = p_v - dir_ * self.vertex_radius
+        # start = p_u + dir_ * self.vertex_radius
+        # end = p_v - dir_ * self.vertex_radius
+        start = p_u.copy()
+        end = p_v.copy()
 
         if abs(rad) < 1e-6:
             return Arrow(
@@ -447,9 +533,13 @@ class LiveGraphEngine:
         normal = side * np.array(
             [-direction[1], direction[0], 0.0]
         )
+        
+        # start = center + direction * self.vertex_radius
+        # end = center - direction * self.vertex_radius
 
-        start = center + direction * self.vertex_radius
-        end = center - direction * self.vertex_radius
+        # The loop starts and ends at the vertex centre.
+        start = center.copy()
+        end = center.copy()
 
         # For a cubic approximation to a semicircle, 4/3 is the standard
         # control-height factor relative to the radius.
@@ -459,8 +549,19 @@ class LiveGraphEngine:
         )
         control_height = (4.0 / 3.0) * loop_radius
 
-        control_1 = start + normal * control_height
-        control_2 = end + normal * control_height
+        side_spread = 0.35 * self.edge_length
+
+        control_1 = (
+            start
+            - direction * side_spread
+            + normal * control_height
+        )
+
+        control_2 = (
+            end
+            + direction * side_spread
+            + normal * control_height
+        )
 
         loop = CubicBezier(
             start,
@@ -470,7 +571,7 @@ class LiveGraphEngine:
             color=color,
             stroke_width=2,
         )
-        loop.add_tip(tip_length=self.arrow_tip)
+        # loop.add_tip(tip_length=self.arrow_tip)
 
         return loop
 
@@ -505,8 +606,10 @@ class LiveGraphEngine:
             )
 
         dir_ = d / length
-        start = p_u + dir_ * self.vertex_radius
-        end = p_v - dir_ * self.vertex_radius
+        # start = p_u + dir_ * self.vertex_radius
+        # end = p_v - dir_ * self.vertex_radius
+        start = p_u.copy()
+        end = p_v.copy()
 
         if abs(rad) < 1e-6:
             return Arrow(
@@ -571,7 +674,7 @@ class LiveGraphEngine:
 
         # Select a stable side for the bulge. Preserve the sign of an
         # existing curvature; straight edges consistently bend left.
-        side = -1.0 if rad < 0.0 else 1.0
+        side = 1.0 if rad < 0.0 else -1.0
 
         current_normal = side * np.array(
             [-current_direction[1], current_direction[0], 0.0]
@@ -597,43 +700,46 @@ class LiveGraphEngine:
             # Smooth the transition so curvature does not suddenly start.
             loop_progress = smooth(float(loop_progress))
 
-        midpoint = 0.5 * (p_u + p_v)
+        # midpoint = 0.5 * (p_u + p_v)
 
-        # Ordinary trimmed endpoints.
-        if current_length > 2.0 * self.vertex_radius + 1e-6:
-            ordinary_start = (
-                p_u + current_direction * self.vertex_radius
-            )
-            ordinary_end = (
-                p_v - current_direction * self.vertex_radius
-            )
-        else:
-            # Once the dots overlap, ordinary trimmed endpoints would
-            # reverse order. Collapse them toward the midpoint instead.
-            half_visible = max(
-                0.5 * current_length - self.vertex_radius,
-                0.0,
-            )
-            ordinary_start = (
-                midpoint - current_direction * half_visible
-            )
-            ordinary_end = (
-                midpoint + current_direction * half_visible
-            )
+        # # Ordinary trimmed endpoints.
+        # if current_length > 2.0 * self.vertex_radius + 1e-6:
+        #     ordinary_start = (
+        #         p_u + current_direction * self.vertex_radius
+        #     )
+        #     ordinary_end = (
+        #         p_v - current_direction * self.vertex_radius
+        #     )
+        # else:
+        #     # Once the dots overlap, ordinary trimmed endpoints would
+        #     # reverse order. Collapse them toward the midpoint instead.
+        #     half_visible = max(
+        #         0.5 * current_length - self.vertex_radius,
+        #         0.0,
+        #     )
+        #     ordinary_start = (
+        #         midpoint - current_direction * half_visible
+        #     )
+        #     ordinary_end = (
+        #         midpoint + current_direction * half_visible
+        #     )
 
-        # Final loop endpoints. At loop_progress == 1 these lie on
-        # opposite sides of the merged vertex.
-        loop_start = midpoint + direction * self.vertex_radius
-        loop_end = midpoint - direction * self.vertex_radius
+        # # Final loop endpoints. At loop_progress == 1 these lie on
+        # # opposite sides of the merged vertex.
+        # loop_start = midpoint + direction * self.vertex_radius
+        # loop_end = midpoint - direction * self.vertex_radius
 
-        start = (
-            (1.0 - loop_progress) * ordinary_start
-            + loop_progress * loop_start
-        )
-        end = (
-            (1.0 - loop_progress) * ordinary_end
-            + loop_progress * loop_end
-        )
+        # start = (
+        #     (1.0 - loop_progress) * ordinary_start
+        #     + loop_progress * loop_start
+        # )
+        # end = (
+        #     (1.0 - loop_progress) * ordinary_end
+        #     + loop_progress * loop_end
+        # )
+
+        start = p_u.copy()
+        end = p_v.copy()
 
         # Approximate the original CurvedArrow bulge. The important point
         # is that the final loop bulge is an absolute distance and
@@ -670,10 +776,24 @@ class LiveGraphEngine:
 
         # When the edge is long, the controls follow the chord. When it
         # becomes a loop, they settle above the final loop endpoints.
-        chord_control = 0.35 * (end - start)
+        side_spread = 0.35 * self.edge_length
+        ordinary_chord_control = 0.35 * (end - start)
 
-        control_1 = start + chord_control + normal * bulge
-        control_2 = end - chord_control + normal * bulge
+        loop_chord_control = direction * side_spread
+
+        control_1 = (
+            start
+            + (1.0 - loop_progress) * ordinary_chord_control
+            - loop_progress * loop_chord_control
+            + normal * bulge
+        )
+
+        control_2 = (
+            end
+            - (1.0 - loop_progress) * ordinary_chord_control
+            + loop_progress * loop_chord_control
+            + normal * bulge
+        )
 
         curve = CubicBezier(
             start,
@@ -683,7 +803,7 @@ class LiveGraphEngine:
             color=color,
             stroke_width=2,
         )
-        curve.add_tip(tip_length=self.arrow_tip)
+        # curve.add_tip(tip_length=self.arrow_tip)
 
         return curve
 
@@ -1023,8 +1143,10 @@ class LiveGraphEngine:
         fold_edges: list[tuple[int, int, str]] | None = None,
     ) -> list[tuple[Any, Any]]:
         """
-        Make every edge incident to a moving vertex follow its endpoints
-        continuously during the animation.
+        Make every edge incident to a moving vertex follow its endpoints.
+
+        Any tracked edge whose endpoint distance decreases gains absolute
+        curvature. If its endpoints coincide, it settles into a loop.
         """
         tracked = []
 
@@ -1036,12 +1158,41 @@ class LiveGraphEngine:
 
             rad = self.edge_curvatures.get(key, 0.0)
 
-            def updater(mob, ekey=key, erad=rad):
+            initial_p_u = np.array(
+                self.dots[u].get_center()
+                if u in self.dots
+                else self.layout.get(u),
+                dtype=float,
+            )
+
+            initial_p_v = np.array(
+                self.dots[v].get_center()
+                if v in self.dots
+                else self.layout.get(v),
+                dtype=float,
+            )
+
+            initial_chord = initial_p_v - initial_p_u
+            initial_length = float(
+                np.linalg.norm(initial_chord[:2])
+            )
+
+            if initial_length > 1e-9:
+                initial_direction = initial_chord / initial_length
+            else:
+                initial_direction = np.array(
+                    [1.0, 0.0, 0.0]
+                )
+
+            def updater(
+                mob,
+                ekey=key,
+                erad=rad,
+                original_length=initial_length,
+                original_direction=initial_direction,
+            ):
                 a, b, _ = ekey
 
-                # IMPORTANT: read positions from the moving Dot objects,
-                # not from self.layout, because layout is only updated
-                # after the animation finishes.
                 p_a = (
                     self.dots[a].get_center()
                     if a in self.dots
@@ -1054,14 +1205,15 @@ class LiveGraphEngine:
                     else self.layout.get(b)
                 )
 
-                # Preserve whatever colour the edge currently has.
                 color = mob.get_color()
 
-                new_edge = self._edge_from_points(
+                new_edge = self._shrinking_edge_from_points(
                     p_a,
                     p_b,
                     color,
                     rad=erad,
+                    initial_length=original_length,
+                    initial_direction=original_direction,
                 )
 
                 mob.become(new_edge)
@@ -1179,13 +1331,13 @@ class LiveGraphEngine:
         return min_gap
 
     def _best_curvature(
-    self,
-    u: int,
-    v: int,
-    *,
-    min_gap: float = np.pi / 12,       # 15 degrees
-    candidates=(-0.35, -0.25, -0.15, 0.0, 0.15, 0.25, 0.35),
-) -> float:
+        self,
+        u: int,
+        v: int,
+        *,
+        min_gap: float = np.pi / 12,       # 15 degrees
+        candidates=(-0.35, -0.25, -0.15, 0.0, 0.15, 0.25, 0.35),
+    ) -> float:
         """
         Return the curvature that keeps the arc (u, v) as far as possible
         from other edges incident to u or v.
@@ -1206,6 +1358,71 @@ class LiveGraphEngine:
                 best_gap = gap
                 best_rad = rad
         return best_rad
+
+    def _update_local_curvatures(
+        self,
+        affected_vertex: int,
+    ) -> None:
+        """
+        Re-evaluate curvature only in the neighbourhood affected by
+        a glue operation.
+        """
+        changed = []
+
+        # Find all edges incident to the affected vertex
+        affected_edges = {
+            key
+            for key in self.edges
+            if key[0] == affected_vertex or key[1] == affected_vertex
+        }
+
+        for key in affected_edges:
+            u, v, label = key
+
+            # Loops already acquired their geometry during the fold.
+            if u == v:
+                continue
+
+            old_rad = self.edge_curvatures.get(key, 0.0)
+
+            new_rad = self._best_curvature(
+                u,
+                v,
+            )
+
+            if abs(new_rad - old_rad) < 1e-6:
+                continue
+
+            edge = self.edges[key]
+
+            target = self._make_edge(
+                u,
+                v,
+                label,
+                rad=new_rad,
+            )
+
+            if target is None:
+                continue
+
+            changed.append(
+                (key, edge, target, new_rad)
+            )
+
+        if changed:
+            self.scene.play(
+                *[
+                    edge.animate.become(target)
+                    for _, edge, target, _ in changed
+                ],
+                run_time=max(
+                    self.run_time * 0.5,
+                    0.2,
+                ),
+            )
+
+        for key, _, _, new_rad in changed:
+            self.edge_curvatures[key] = new_rad
 
     def add_edge(self, u: int, v: int, label: str, *, flash_phase: bool = True) -> None:
         """
@@ -1266,87 +1483,281 @@ class LiveGraphEngine:
         fold_edges: list[tuple[int, int, str]] | None = None,
         flash_phase: bool = False,
     ) -> None:
+        """
+        Glue the given vertices and animate the identification.
+
+        The operation proceeds in four stages:
+
+        1. Determine the merge target and animate the vertices/incident edges.
+        2. Update the mathematical graph and vertex bookkeeping.
+        3. Reconcile pre-glue edge keys with the post-glue graph.
+        4. Locally refresh neighbour directions and visual curvatures.
+        """
         vertices = sorted(set(vertices))
+
         if len(vertices) <= 1:
             return
+
+        merged = set(vertices)
         survivor = vertices[0]
 
-        if merge_at == "survivor":
-            target = self.layout.get(survivor)
-        else:
-            target = np.mean([self.layout.get(v) for v in vertices], axis=0)
-        target = self._resolve_merge_target(vertices, target)
+        # -------------------------------------------------------------
+        # 1. Choose the merge target
+        # -------------------------------------------------------------
 
-        highlighted = []
-        if fold_edges:
-            highlighted = [self.edges.get(k) for k in fold_edges if k in self.edges]
-        if flash_phase and highlighted:
-            self._flash_edges(highlighted, self.fold_color)
+        if merge_at == "survivor":
+            target = self.layout.get(survivor).copy()
+        else:
+            target = np.mean(
+                [self.layout.get(v) for v in vertices],
+                axis=0,
+            )
+            target = self._resolve_merge_target(
+                vertices,
+                target,
+            )
+
+        # -------------------------------------------------------------
+        # 2. Highlight the actual fold edges
+        # -------------------------------------------------------------
+
+        if flash_phase and fold_edges:
+            highlighted = [
+                self.edges[key]
+                for key in fold_edges
+                if key in self.edges
+            ]
+
+            self._flash_edges(
+                highlighted,
+                self.fold_color,
+            )
+
+        # -------------------------------------------------------------
+        # 3. Determine the local neighbourhood affected by the glue
+        #
+        # Do this BEFORE changing vertex numbers.
+        #
+        # We include:
+        #   - every vertex being glued;
+        #   - every vertex adjacent to one of those vertices.
+        #
+        # These are exactly the vertices whose neighbour-direction
+        # caches can become invalid when the glued vertices move.
+        # -------------------------------------------------------------
+
+        affected_vertices = set(vertices)
+
+        for u, v, _ in self.edges:
+            if u in merged or v in merged:
+                affected_vertices.add(u)
+                affected_vertices.add(v)
+
+        # Take a snapshot of the old edge registry before topology changes.
+        old_edge_mobjects = dict(self.edges)
+
+        # -------------------------------------------------------------
+        # 4. Make all incident edges follow the moving vertices
+        # -------------------------------------------------------------
 
         moving_vertices = set(vertices)
 
         tracked_edges = self._with_dynamic_incident_edges(
             moving_vertices,
-            fold_edges=fold_edges,
         )
 
-        # For fold animations, first rotate the to-be-glued edges around a
-        # shared pivot so they align without shrinking.
+        # -------------------------------------------------------------
+        # 5. Optional fold alignment
+        # -------------------------------------------------------------
+
         if fold_edges:
-            rotation_plan = self._fold_rotation_plan(vertices, fold_edges)
+            rotation_plan = self._fold_rotation_plan(
+                vertices,
+                fold_edges,
+            )
+
             if rotation_plan is not None:
                 pivot, rotated_target = rotation_plan
-                self._run_fold_rotation(vertices, pivot, rotated_target)
+
+                self._run_fold_rotation(
+                    vertices,
+                    pivot,
+                    rotated_target,
+                )
+
                 target = rotated_target
 
-        # Animate merge: move dots together.
+        # -------------------------------------------------------------
+        # 6. Animate the actual identification
+        # -------------------------------------------------------------
+
         anims = []
+
         for v in vertices:
-            start = self.dots[v].get_center() if v in self.dots else self.layout.get(v)
+            start = (
+                self.dots[v].get_center()
+                if v in self.dots
+                else self.layout.get(v)
+            )
+
             path = Line(start, target)
-            anims.append(MoveAlongPath(self.dots[v], path))
+
+            anims.append(
+                MoveAlongPath(
+                    self.dots[v],
+                    path,
+                )
+            )
+
             if v in self.labels:
-                label_offset = self.labels[v].get_center() - start
-                path_lbl = Line(self.labels[v].get_center(), target + label_offset)
-                anims.append(MoveAlongPath(self.labels[v], path_lbl))
-        self.scene.play(AnimationGroup(*anims), run_time=self.run_time)
-        self._clear_dynamic_incident_edges(tracked_edges)
+                label_offset = (
+                    self.labels[v].get_center() - start
+                )
 
-        old_edge_mobjects = dict(self.edges)
+                path_lbl = Line(
+                    self.labels[v].get_center(),
+                    target + label_offset,
+                )
 
-        # Fade out only dropped vertices; attached edges stay visible and are
-        # transformed into their post-glue geometry below.
-        drops = [v for v in vertices if v != survivor]
-        fade_targets = [self.dots[v] for v in drops]
-        fade_targets += [self.labels[v] for v in drops if v in self.labels]
+                anims.append(
+                    MoveAlongPath(
+                        self.labels[v],
+                        path_lbl,
+                    )
+                )
+
+        self.scene.play(
+            AnimationGroup(*anims),
+            run_time=self.run_time * self.fold_rotate_time_factor,
+            rate_func=smooth,
+        )
+
+        # Make sure dynamic edges see the exact final positions.
+        for edge, _ in tracked_edges:
+            edge.update(0)
+
+        self._clear_dynamic_incident_edges(
+            tracked_edges
+        )
+
+        # -------------------------------------------------------------
+        # 7. Remove the visual copies of dropped vertices
+        # -------------------------------------------------------------
+
+        drops = [
+            v
+            for v in vertices
+            if v != survivor
+        ]
+
+        fade_targets = [
+            self.dots[v]
+            for v in drops
+            if v in self.dots
+        ]
+
+        fade_targets += [
+            self.labels[v]
+            for v in drops
+            if v in self.labels
+        ]
+
         if fade_targets:
             self.scene.play(
                 FadeOut(VGroup(*fade_targets)),
                 run_time=self.run_time / 2,
             )
 
-        # Update internal bookkeeping.
-        self.layout.positions[survivor] = target
+        # -------------------------------------------------------------
+        # 8. Update layout positions
+        # -------------------------------------------------------------
+
+        self.layout.positions[survivor] = np.array(
+            target,
+            dtype=float,
+        )
+
         for v in drops:
-            self.layout.merge(survivor, v, at=target)
+            self.layout.merge(
+                survivor,
+                v,
+                at=target,
+            )
+
             self.dots.pop(v, None)
             self.labels.pop(v, None)
 
-        # Perform the graph operation.
+        # -------------------------------------------------------------
+        # 9. Perform the actual mathematical graph operation
+        # -------------------------------------------------------------
+
         self.graph.glue(vertices)
 
-        # Renumber the mobject dicts.
-        for v in sorted(drops, reverse=True):
-            self._apply_shift(v, shift_edges=False)
+        # -------------------------------------------------------------
+        # 10. Renumber layout/dot/label bookkeeping
+        # -------------------------------------------------------------
 
-        # Rebuild angle slots and morph old edge mobjects into their
-        # final post-glue edge set.
-        self._rebuild_angle_slots()
+        for removed in sorted(drops, reverse=True):
+            self._apply_shift(
+                removed,
+                shift_edges=False,
+            )
+
+        # -------------------------------------------------------------
+        # 11. Map the affected OLD vertex numbers to their NEW numbers
+        # -------------------------------------------------------------
+
+        affected_vertices_after_glue = {
+            self._map_vertex_after_glue(
+                vertex,
+                merged=merged,
+                survivor=survivor,
+                drops=drops,
+            )
+            for vertex in affected_vertices
+        }
+
+        # Only retain vertices which actually exist after the glue.
+        affected_vertices_after_glue = {
+            vertex
+            for vertex in affected_vertices_after_glue
+            if self.layout.has(vertex)
+        }
+
+        # -------------------------------------------------------------
+        # 12. Reconcile edge bookkeeping
+        #
+        # No visual morphing here. Surviving mobjects keep exactly the
+        # geometry produced during the fold animation.
+        # -------------------------------------------------------------
+
         self._reconcile_edges_after_glue(
             old_edge_mobjects,
             vertices=vertices,
             survivor=survivor,
             drops=drops,
+        )
+
+        # -------------------------------------------------------------
+        # 13. Locally refresh neighbour-direction information
+        #
+        # This replaces the old global _rebuild_angle_slots().
+        # -------------------------------------------------------------
+
+        self._refresh_neighbour_angles(
+            affected_vertices_after_glue
+        )
+
+        # -------------------------------------------------------------
+        # 14. Locally reconsider visual curvature
+        #
+        # This is separate from neighbour angles. Curvature changes
+        # affect tangent geometry, but do not change which direction
+        # neighbouring vertices occupy.
+        # -------------------------------------------------------------
+
+        self._update_local_curvatures(
+            affected_vertices_after_glue
         )
 
 
@@ -1379,78 +1790,70 @@ class LiveGraphEngine:
         vertices: list[int],
         survivor: int,
         drops: list[int],
-    ) -> None:
+    ) -> set[tuple[int, int, str]]:
         """
-        Keep edge continuity across glue by remapping pre-glue edge mobjects
-        to the post-glue edge set and morphing them to final geometry.
+        Remap edge bookkeeping after glue without changing surviving
+        edge geometry.
+
+        Returns the set of final edge keys whose local geometry may
+        need to be reconsidered.
         """
         merged = set(vertices)
         final_keys = self._final_positive_edge_keys()
-        curvatures = self._compute_edge_curvatures()
 
-        mapped: dict[tuple[int, int, str], list[Any]] = {}
-        stale: list[Any] = []
+        old_curvatures = dict(self.edge_curvatures)
 
-        for key, edge in old_edge_mobjects.items():
-            u, v, label = key
+        new_edges = {}
+        new_curvatures = {}
+
+        to_remove = []
+
+        for old_key, edge in old_edge_mobjects.items():
+            u, v, label = old_key
+
             new_u = self._map_vertex_after_glue(
                 u,
                 merged=merged,
                 survivor=survivor,
                 drops=drops,
             )
+
             new_v = self._map_vertex_after_glue(
                 v,
                 merged=merged,
                 survivor=survivor,
                 drops=drops,
             )
+
             new_key = (new_u, new_v, label)
-            if new_key in final_keys:
-                mapped.setdefault(new_key, []).append(edge)
-            else:
-                stale.append(edge)
 
-        self.edges = {}
-        morph_anims = []
-        duplicates_to_fade: list[Any] = []
-        to_create: list[Any] = []
-
-        for key in final_keys:
-            u, v, label = key
-            target = self._make_edge(u, v, label, rad=curvatures.get(key, 0.0))
-            if target is None:
+            if new_key not in final_keys:
+                to_remove.append(edge)
                 continue
 
-            bucket = mapped.get(key, [])
-            if bucket:
-                rep = bucket[0]
-                morph_anims.append(rep.animate.become(target))
-                self.edges[key] = rep
-                if len(bucket) > 1:
-                    duplicates_to_fade.extend(bucket[1:])
-            else:
-                self.edges[key] = target
-                to_create.append(target)
+            if new_key in new_edges:
+                to_remove.append(edge)
+                continue
 
-        if morph_anims:
-            self.scene.play(
-                AnimationGroup(*morph_anims),
-                run_time=max(self.run_time * 0.55, 0.20),
+            new_edges[new_key] = edge
+            new_curvatures[new_key] = old_curvatures.get(
+                old_key,
+                0.0,
             )
 
-        fade_list = [e for e in stale + duplicates_to_fade if e is not None]
-        if fade_list:
-            self.scene.play(
-                FadeOut(VGroup(*fade_list)),
-                run_time=max(self.run_time * 0.35, 0.12),
+        if to_remove:
+            self.scene.remove(*to_remove)
+
+        missing = final_keys - set(new_edges)
+
+        if missing:
+            raise RuntimeError(
+                "Glue produced final edges with no pre-glue visual edge: "
+                f"{missing}"
             )
 
-        if to_create:
-            self.scene.play(
-                FadeIn(VGroup(*to_create)),
-                run_time=max(self.run_time * 0.35, 0.12),
-            )
+        self.edges = new_edges
+        self.edge_curvatures = new_curvatures
 
 
     def _redraw_edges(self) -> None:
