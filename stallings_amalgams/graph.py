@@ -5,7 +5,6 @@ import networkx as nx
 from typing import Protocol
 import numpy as np
 import copy
-import networkx as nx
 
 # ======================================================================================================================
 
@@ -19,36 +18,74 @@ class GraphObserver(Protocol):
 
     def before_add_edge(
         self,
-        graph: "Graph",
         u: int,
         v: int,
         label: str,
     ) -> None:
+        """
+        Called before an edge is added to the graph. Tells us the initial and terminal vertices (and if one of them is new), 
+        and the label of the edge.
+        """
         ...
 
     def after_add_edge(
         self,
-        graph: "Graph",
         u: int,
         v: int,
         label: str,
-        new_vertex: bool,
+        new_vertices: tuple[int, ...],
     ) -> None:
+        """
+        Called after an edge is added to the graph. 
+        Tells the observer the vertices' index are, in case they changed.
+        """
         ...
 
     def before_glue(
         self,
-        graph: "Graph",
         vertices: tuple[int, ...],
+        fold_edges: tuple[tuple[int, int, str], ...],
+        reason: str,
     ) -> None:
+        """
+        Called before vertices are glued together. Tells the observer which vertices are being glued.
+        """
         ...
 
     def after_glue(
         self,
-        graph: "Graph",
-        vertices: tuple[int, ...],
+        vertex_map: dict[int, int],
     ) -> None:
+        """
+        Called after vertices are glued together. Tells the observer the indices of the glued vertices, in case they changed.?
+        """
         ...
+
+    def before_Wedge(
+            self,
+            other: Graph,
+            vertex: int,
+            other_vertex: int,
+            vertex_map: dict[int, int],
+        ) -> None:
+            ...
+
+    def after_wedge_expansion(
+            self,
+            other: Graph,
+            vertex: int,
+            other_vertex: int,
+        ) -> None:
+            ...
+
+    def after_Wedge(
+            self,
+            other: Graph,
+            vertex: int,
+            other_vertex: int,
+            vertex_map: dict[int, int],
+        ) -> None:
+            ...
 
 
 class Graph:
@@ -141,7 +178,7 @@ class Graph:
         callback = getattr(self.observer, method, None)
 
         if callback is not None:
-            callback(self, *args, **kwargs)
+            callback( *args, **kwargs)
 
     def initialize(self, n_verts, labels):
         """
@@ -261,16 +298,20 @@ class Graph:
             vert_end,
             label,
         )
+        new_vertices = []
+
         inverse=label[:-3] if label[-3:]=="^-1" else label + "^-1"
         n_new=0
         if vert_ini ==-1:
             n_new+=1
             self.n_verts+=1
             vert_ini=self.n_verts-1
+            new_vertices.append(vert_ini)
         if vert_end==-1:
             n_new+=1
             self.n_verts+=1
             vert_end=self.n_verts-1        
+            new_vertices.append(vert_end)
         if n_new>0:
             for letter in self.mat:
                 a=self.mat[letter]
@@ -289,7 +330,7 @@ class Graph:
             vert_ini,
             vert_end,
             label,
-            n_new > 0,
+            tuple(new_vertices),
         )
 
     def remove_vertex(self, vertex: int) -> None:
@@ -403,7 +444,49 @@ class Graph:
         print(output)
 
 
-    def glue(self, vertices: list[int]) -> None:
+    def _glue_vertex_map(
+        self,
+        vertices: tuple[int, ...],
+    ) -> dict[int, int]:
+        """
+        Return the old-to-new vertex map for identifying vertices.
+
+        The smallest vertex survives.
+        """
+        vertices = tuple(sorted(set(vertices)))
+
+        if not vertices:
+            return {
+                v: v
+                for v in range(self.n_verts)
+            }
+
+        survivor = vertices[0]
+        removed = set(vertices[1:])
+
+        vertex_map = {}
+
+        for v in range(self.n_verts):
+
+            if v in vertices:
+                vertex_map[v] = survivor
+
+            else:
+                shift = sum(
+                    removed_vertex < v
+                    for removed_vertex in removed
+                )
+
+                vertex_map[v] = v - shift
+
+        return vertex_map
+
+    def glue(self,
+        vertices: list[int],
+        *,
+        fold_edges: tuple[tuple[int, int, str], ...] = (),
+        reason : str = "manual"
+    ) -> None:
         """
         Glue the specified vertices into a single vertex.
     
@@ -429,11 +512,6 @@ class Graph:
         to account for deleted vertices with smaller indices.
         """
         vertices = sorted(set(vertices))
-        vertices_snapshot = list(vertices)
-        self._notify(
-                    "before_glue",
-                    vertices_snapshot,
-        )
     
         if len(vertices) <= 1:
             return
@@ -442,6 +520,14 @@ class Graph:
             raise IndexError(
                 f"Vertex indices must be between 0 and {self.n_verts - 1}."
             )
+        vertex_map = self._glue_vertex_map(vertices)
+
+        self._notify(
+            "before_glue",
+            tuple(vertices),
+            fold_edges,
+            reason,
+        )
     
         survivor = vertices[0]
         removed_vertices = vertices[1:]
@@ -479,7 +565,7 @@ class Graph:
         # Notification
         self._notify(
             "after_glue",
-            vertices_snapshot,
+            vertex_map,
         )
         
     def glue_pairs(self,pairs: list[list[int,int]]) -> None:
@@ -516,14 +602,31 @@ class Graph:
                     for vertex in range(self.n_verts):
                         R=np.nonzero(self.mat[label][vertex])[0]
                         if len(R)>1:
-                            self.glue(R)
+                            fold_edges = tuple(
+                                (vertex, int(x), label)
+                                for x in R
+                            )
+
+                            self.glue(
+                                [int(x) for x in R],
+                                fold_edges=fold_edges,
+                                reason="folding",
+                            )
                             fold_found=True
                             break
                             
                             
                         R=np.nonzero(self.mat[label][:,vertex])[0]
                         if len(R)>1:
-                            self.glue(R)
+                            fold_edges = tuple(
+                                (int(x), vertex, label)
+                                for x in R
+                            )
+                            self.glue(
+                                [int(x) for x in R],
+                                fold_edges=fold_edges,
+                                reason="folding",   
+                            )
                             fold_found=True
                             break
                             
@@ -951,6 +1054,36 @@ class Graph:
         D.glue(list(H))
         D.fold()
         return D
+
+    def _wedge_vertex_map(
+        self,
+        other: Graph,
+        vertex: int,
+        other_vertex: int,
+    ) -> dict[int, int]:
+        """
+        Return the final vertex index of each vertex of `other`
+        after attaching it to `self`.
+
+        Keys are vertex indices in `other`.
+        Values are indices in the resulting graph.
+        """
+        n1 = self.n_verts
+
+        vertex_map = {}
+
+        for j in range(other.n_verts):
+
+            if j == other_vertex:
+                vertex_map[j] = vertex
+
+            elif j < other_vertex:
+                vertex_map[j] = n1 + j
+
+            else:
+                vertex_map[j] = n1 + j - 1
+
+        return vertex_map
     
     def Wedge(self,G2,u,v):
         """
@@ -964,6 +1097,26 @@ class Graph:
         Output:
             The Graph object corresponding to the mentioned wedge
         """
+        if not 0 <= u < self.n_verts:
+            raise IndexError("Invalid attachment vertex in self.")
+
+        if not 0 <= v < G2.n_verts:
+            raise IndexError("Invalid attachment vertex in G2.")
+        
+        vertex_map = self._wedge_vertex_map(
+            G2,
+            u,
+            v,
+        )
+
+        self._notify(
+            "before_Wedge",
+            G2,
+            u,
+            v,
+            vertex_map,
+        )
+
         n1=self.n_verts
         self.n_verts+= G2.n_verts
         N = self.n_verts
@@ -975,8 +1128,19 @@ class Graph:
             if label in G2.mat:
                 zero_matrix[n1:,n1:] = G2.mat[label]
             self.mat[label]=zero_matrix
-        self.glue([u,n1+v])
-        
+
+        self._notify(
+            "after_wedge_expansion",
+            G2,
+            u,
+            v,
+        )
+
+        self.glue([u,n1+v],
+            reason="wedge"
+        )
+
+        self._notify("after_Wedge", G2, u, v, vertex_map)
     @staticmethod
     def isomorphic_cayley_graphs(G1, G2):
         """

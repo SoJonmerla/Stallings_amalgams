@@ -176,8 +176,7 @@ def get_Cayley(
 ) -> tuple[Graph,bool]:
     """
     Attempt to build the Cayley graph of the group presented by
-    ``<generators | relators>``. As of 24/09/2026, not yet 100% sure that
-    this terminates if group is finite. But basically we 
+    ``<generators | relators>``. We 
     are just adding conjugates of generators, so obtaining the normal closure N of 
     set of relators R, so at some point, the finite set of generators of N must be 
     obtained.

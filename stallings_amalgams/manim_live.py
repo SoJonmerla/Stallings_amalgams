@@ -23,7 +23,7 @@ from typing import Iterator, Any
 import numpy as np
 from manim import (
     Scene, VGroup, Dot, Text, Arrow, CurvedArrow, Line, Arc, CubicBezier, smooth,
-    FadeIn, FadeOut, Create, GrowFromPoint, AnimationGroup, MoveAlongPath, interpolate_color,
+    FadeIn, Transform, FadeOut, Create, GrowFromPoint, AnimationGroup, MoveAlongPath, interpolate_color,
     MovingCameraScene, YELLOW, WHITE, GREY, GREEN, ORANGE, ORIGIN,
 )
 import networkx as nx
@@ -197,6 +197,8 @@ class LiveGraphEngine:
         self.phase_hold_time = phase_hold_time
         self.phase_fade_time = phase_fade_time
         self.fold_rotate_time_factor = fold_rotate_time_factor
+        self._pending_wedge = None
+        self._pending_glue = None
 
         self.dots: dict[int, Dot] = {}
         self.labels: dict[int, Text] = {}
@@ -211,6 +213,7 @@ class LiveGraphEngine:
     def install(self) -> None:
         """Draw the current graph without animation, using Kamada–Kawai layout."""
         self._layout_with_kk()
+        self.graph.observer = self
 
         vgroup = VGroup()
         for v in range(self.graph.n_verts):
@@ -273,28 +276,310 @@ class LiveGraphEngine:
                 # Unreachable from the basepoint; place at origin as a fallback.
                 self.layout.positions[v] = np.zeros(3)
 
+    def _free_component_position(self) -> np.ndarray:
+        """
+        Find a position for a new disconnected component,
+        to the right of the existing graph.
+        """
+        if not self.layout.positions:
+            return np.zeros(3)
 
-    def _rebuild_angle_slots(self) -> None:
+        points = np.array(list(self.layout.positions.values()))
+
+        rightmost = np.max(points[:, 0])
+        centre_y = np.mean(points[:, 1])
+
+        return np.array([
+            rightmost + 2.0 * self.edge_length,
+            centre_y,
+            0.0,
+        ])
+
+    def _grow_edge_with_vertex(
+        self,
+        u: int,
+        v: int,
+        label: str,
+        *,
+        moving_vertex: int,
+    ) -> None:
         """
-        Rebuild the angle-slot bookkeeping from the *current* positions
-        and edge set.  Called after install and after any glue, so that
-        later ``place_new`` calls know which directions are already taken
-        at each vertex.
+        Animate a newly created edge together with its moving endpoint.
         """
-        self.layout._angle_slots = {}
-        for label in self.graph.mat:
-            if label.endswith("^-1"):
-                continue
-            for u, v in np.argwhere(self.graph.mat[label]):
-                u, v = int(u), int(v)
-                if u == v:
-                    continue
-                d = self.layout.positions[v] - self.layout.positions[u]
-                if np.linalg.norm(d[:2]) < 1e-9:
-                    continue
-                self.layout._angle_slots.setdefault(u, []).append(
-                    float(np.arctan2(d[1], d[0]))
+
+        fixed_vertex = v if moving_vertex == u else u
+
+        target = self.layout.get(moving_vertex).copy()
+        start = self.dots[fixed_vertex].get_center().copy()
+
+        moving_dot = self.dots[moving_vertex]
+
+        # Initially place the new vertex at the existing vertex.
+        moving_dot.move_to(start)
+
+        if moving_vertex in self.labels:
+            moving_label = self.labels[moving_vertex]
+            label_offset = moving_label.get_center() - target
+            moving_label.move_to(start + label_offset)
+        else:
+            moving_label = None
+
+        self.scene.add(moving_dot)
+
+        if moving_label is not None:
+            self.scene.add(moving_label)
+
+        key = (u, v, label)
+
+        rad = 0.0
+
+        edge = self._make_edge(u, v, label, rad=rad)
+
+        if edge is None:
+            return
+
+        edge.set_color(self.grow_color)
+
+        def update_edge(mob):
+            p_u = self.dots[u].get_center()
+            p_v = self.dots[v].get_center()
+
+            new_edge = self._edge_from_points(
+                p_u,
+                p_v,
+                self.grow_color,
+                rad=rad,
+            )
+
+            mob.become(new_edge)
+
+        edge.add_updater(update_edge)
+
+        self.edges[key] = edge
+        self.edge_curvatures[key] = rad
+
+        self.scene.add(edge)
+
+        animations = [
+            moving_dot.animate.move_to(target),
+        ]
+
+        if moving_label is not None:
+            animations.append(
+                moving_label.animate.move_to(
+                    target + label_offset
                 )
+            )
+
+        self.scene.play(
+            *animations,
+            run_time=self.run_time,
+            rate_func=smooth,
+        )
+
+        edge.remove_updater(update_edge)
+
+        # Restore the canonical final edge geometry.
+        final_edge = self._make_edge(
+            u,
+            v,
+            label,
+            rad=rad,
+        )
+
+        edge.become(final_edge)
+
+        self._temporary_edge_color(
+            edge,
+            self.grow_color,
+        )
+
+    def before_add_edge(
+        self,
+        u: int,
+        v: int,
+        label: str,
+    ) -> None:
+        """
+        Called before the graph adds an edge.  The engine can animate
+        the preparations for the addition of the edge if we want.
+        """
+        pass
+
+
+    def after_add_edge(
+        self,
+        u: int,
+        v: int,
+        label: str,
+        new_vertices: tuple[int, ...],
+    ) -> None:
+        """
+        Animate an edge addition.
+
+        If new vertices are created, animate the edge growing
+        while the new terminal vertex follows its endpoint.
+        """
+
+        # Normalize inverse labels to the displayed orientation.
+        if label.endswith("^-1"):
+            label = label[:-3]
+            u, v = v, u
+
+        key = (u, v, label)
+
+        if key in self.edges:
+            return
+
+        new = set(new_vertices)
+
+        # --------------------------------------------------
+        # Case 1: both vertices already exist
+        # --------------------------------------------------
+        if not new:
+
+            rad = self._best_curvature(u, v)
+
+            edge = self._make_edge(
+                u, v, label, rad=rad
+            )
+
+            if edge is None:
+                return
+
+            self.edges[key] = edge
+            self.edge_curvatures[key] = rad
+
+            edge.set_color(self.grow_color)
+
+            self.scene.play(
+                Create(edge),
+                run_time=self.run_time,
+            )
+
+            self._temporary_edge_color(
+                edge,
+                self.grow_color,
+            )
+
+        # --------------------------------------------------
+        # Case 2: exactly one new vertex
+        # --------------------------------------------------
+        elif len(new) == 1:
+
+            new_vertex = next(iter(new))
+            parent = v if new_vertex == u else u
+
+            # Choose the final position.
+            self.layout.place_new(new_vertex, parent)
+
+            dot, lbl = self._make_vertex(new_vertex)
+
+            self.dots[new_vertex] = dot
+
+            if lbl is not None:
+                self.labels[new_vertex] = lbl
+
+            # _grow_edge_with_vertex will position and animate
+            # the new dot and its label.
+
+            self._grow_edge_with_vertex(
+                u,
+                v,
+                label,
+                moving_vertex=new_vertex,
+            )
+
+        # --------------------------------------------------
+        # Case 3: both vertices are new
+        # --------------------------------------------------
+        else:
+
+            # Place the initial vertex in a free region.
+            initial_position = self._free_component_position()
+
+            self.layout.init_vertex(
+                u,
+                initial_position,
+            )
+
+            dot_u, lbl_u = self._make_vertex(u)
+
+            self.dots[u] = dot_u
+
+            anims = [FadeIn(dot_u)]
+
+            if lbl_u is not None:
+                self.labels[u] = lbl_u
+                anims.append(FadeIn(lbl_u))
+
+            self.scene.play(
+                *anims,
+                run_time=self.run_time / 2,
+            )
+
+            # Place the terminal vertex relative to u.
+            self.layout.place_new(v, u)
+
+            dot_v, lbl_v = self._make_vertex(v)
+
+            self.dots[v] = dot_v
+
+            self.scene.add(dot_v)
+
+            if lbl_v is not None:
+                self.labels[v] = lbl_v
+                self.scene.add(lbl_v)
+
+            self._grow_edge_with_vertex(
+                u,
+                v,
+                label,
+                moving_vertex=v,
+            )
+
+        self._refresh_neighbour_angles({u, v})
+
+
+    def before_Wedge(
+        self,
+        other: Graph,
+        vertex: int,
+        other_vertex: int,
+        vertex_map: dict[int, int],
+    ) -> None:
+        """
+        Prepare the animation of a wedge operation.
+        """
+
+        self._pending_wedge = {
+            "n1": self.graph.n_verts,
+            "vertex": vertex,
+            "other_vertex": other_vertex,
+            "vertex_map": vertex_map,
+        }
+
+    # def _rebuild_angle_slots(self) -> None:
+    #     """
+    #     Rebuild the angle-slot bookkeeping from the *current* positions
+    #     and edge set.  Called after install and after any glue, so that
+    #     later ``place_new`` calls know which directions are already taken
+    #     at each vertex.
+    #     """
+    #     self.layout._angle_slots = {}
+    #     for label in self.graph.mat:
+    #         if label.endswith("^-1"):
+    #             continue
+    #         for u, v in np.argwhere(self.graph.mat[label]):
+    #             u, v = int(u), int(v)
+    #             if u == v:
+    #                 continue
+    #             d = self.layout.positions[v] - self.layout.positions[u]
+    #             if np.linalg.norm(d[:2]) < 1e-9:
+    #                 continue
+    #             self.layout._angle_slots.setdefault(u, []).append(
+    #                 float(np.arctan2(d[1], d[0]))
+    #             )
 
     
     def _refresh_neighbour_angles(
@@ -1186,6 +1471,7 @@ class LiveGraphEngine:
 
             def updater(
                 mob,
+                *,
                 ekey=key,
                 erad=rad,
                 original_length=initial_length,
@@ -1361,7 +1647,7 @@ class LiveGraphEngine:
 
     def _update_local_curvatures(
         self,
-        affected_vertex: int,
+        affected_vertices: set[int],
     ) -> None:
         """
         Re-evaluate curvature only in the neighbourhood affected by
@@ -1373,7 +1659,7 @@ class LiveGraphEngine:
         affected_edges = {
             key
             for key in self.edges
-            if key[0] == affected_vertex or key[1] == affected_vertex
+            if key[0] in affected_vertices or key[1] in affected_vertices
         }
 
         for key in affected_edges:
@@ -1424,78 +1710,90 @@ class LiveGraphEngine:
         for key, _, _, new_rad in changed:
             self.edge_curvatures[key] = new_rad
 
-    def add_edge(self, u: int, v: int, label: str, *, flash_phase: bool = True) -> None:
-        """
-        Add an edge to the underlying graph and animate it.
+    # def add_edge(self, u: int, v: int, label: str, *, flash_phase: bool = True) -> None:
+    #     """
+    #     Add an edge to the underlying graph and animate it.
 
-        If ``v == -1``, a new vertex is created first.
-        """
+    #     If ``v == -1``, a new vertex is created first.
+    #     """
 
-        if v == -1:
-            new_v = self.graph.n_verts              # the id the graph will assign
-            self.add_vertex(new_v, u)               # place it in the layout
-            rad = 0                                 
-            self.graph.add_edge(u, -1, label)       # graph creates vertex at new_v
+    #     if v == -1:
+    #         new_v = self.graph.n_verts              # the id the graph will assign
+    #         self.add_vertex(new_v, u)               # place it in the layout
+    #         rad = 0                                 
+    #         self.graph.add_edge(u, -1, label)       # graph creates vertex at new_v
         
-        else:
-            new_v = v
-            rad = self._best_curvature(u, v)
-            self.graph.add_edge(u, v, label)
+    #     else:
+    #         new_v = v
+    #         rad = self._best_curvature(u, v)
+    #         self.graph.add_edge(u, v, label)
 
    
 
-        key = (u, new_v, label)
+    #     key = (u, new_v, label)
 
-        edge = self._make_edge(
-            u,
-            new_v,
-            label,
-            rad=rad,
-        )
+    #     edge = self._make_edge(
+    #         u,
+    #         new_v,
+    #         label,
+    #         rad=rad,
+    #     )
 
-        if edge is None:
+    #     if edge is None:
+    #         return
+
+    #     self.edges[key] = edge
+    #     self.edge_curvatures[key] = rad
+
+    #     # The edge must already be green when Create starts.
+    #     if flash_phase:
+    #         edge.set_color(self.grow_color)
+
+    #     self.scene.play(
+    #         Create(edge),
+    #         run_time=self.run_time,
+    #     )
+
+    #     # Start the non-blocking timer after Create finishes.
+    #     if flash_phase:
+    #         self._temporary_edge_color(
+    #             edge,
+    #             self.grow_color,
+    #         )
+
+
+    def before_glue(
+        self,
+        vertices: tuple[int, ...],
+        fold_edges: tuple[tuple[int, int, str], ...],
+        reason: str,
+    ):
+        vertices = sorted(set(vertices))
+        fold_edges = list(fold_edges)
+        is_fold = reason == "folding"
+        if len(vertices) <= 1:
             return
 
-        self.edges[key] = edge
-        self.edge_curvatures[key] = rad
+        if reason == "wedge": # wedge gluing is a special case where we don't animate the glue, but we still need to record the affected vertices and the target position for the survivor vertex.
+            survivor = vertices[0]
+            drops = vertices[1:]
+            merged = set(vertices)
 
-        # The edge must already be green when Create starts.
-        if flash_phase:
-            edge.set_color(self.grow_color)
+            affected_vertices = set(vertices)
 
-        self.scene.play(
-            Create(edge),
-            run_time=self.run_time,
-        )
+            for u, v, _ in self.edges:
+                if u in merged or v in merged:
+                    affected_vertices.update((u, v))
 
-        # Start the non-blocking timer after Create finishes.
-        if flash_phase:
-            self._temporary_edge_color(
-                edge,
-                self.grow_color,
-            )
+            self._pending_glue = {
+                "vertices": vertices,
+                "survivor": survivor,
+                "drops": drops,
+                "affected_vertices": affected_vertices,
+                "old_edge_mobjects": dict(self.edges),
+                "target": self.layout.get(survivor).copy(),
+            }
 
-    def glue(
-        self,
-        vertices: list[int],
-        *,
-        merge_at: str = "survivor",
-        fold_edges: list[tuple[int, int, str]] | None = None,
-        flash_phase: bool = False,
-    ) -> None:
-        """
-        Glue the given vertices and animate the identification.
-
-        The operation proceeds in four stages:
-
-        1. Determine the merge target and animate the vertices/incident edges.
-        2. Update the mathematical graph and vertex bookkeeping.
-        3. Reconcile pre-glue edge keys with the post-glue graph.
-        4. Locally refresh neighbour directions and visual curvatures.
-        """
-        vertices = sorted(set(vertices))
-
-        if len(vertices) <= 1:
             return
 
         merged = set(vertices)
@@ -1505,31 +1803,26 @@ class LiveGraphEngine:
         # 1. Choose the merge target
         # -------------------------------------------------------------
 
-        if merge_at == "survivor":
-            target = self.layout.get(survivor).copy()
-        else:
+        if is_fold:
             target = np.mean(
                 [self.layout.get(v) for v in vertices],
                 axis=0,
             )
-            target = self._resolve_merge_target(
-                vertices,
-                target,
-            )
+            target = self._resolve_merge_target(vertices, target)
+        else:
+            target = self.layout.get(survivor).copy()
 
         # -------------------------------------------------------------
         # 2. Highlight the actual fold edges
         # -------------------------------------------------------------
 
-        if flash_phase and fold_edges:
-            highlighted = [
-                self.edges[key]
-                for key in fold_edges
-                if key in self.edges
-            ]
-
+        if is_fold:
             self._flash_edges(
-                highlighted,
+                [
+                    self.edges[key]
+                    for key in fold_edges
+                    if key in self.edges
+                ],
                 self.fold_color,
             )
 
@@ -1590,55 +1883,63 @@ class LiveGraphEngine:
         # -------------------------------------------------------------
         # 6. Animate the actual identification
         # -------------------------------------------------------------
+        needs_movement = any(
+            np.linalg.norm(
+                self.dots[v].get_center() - target
+            ) > 1e-6
+            for v in vertices
+        )
 
-        anims = []
+        if needs_movement:
+            # Your existing movement animation.
+            anims = []
 
-        for v in vertices:
-            start = (
-                self.dots[v].get_center()
-                if v in self.dots
-                else self.layout.get(v)
-            )
-
-            path = Line(start, target)
-
-            anims.append(
-                MoveAlongPath(
-                    self.dots[v],
-                    path,
-                )
-            )
-
-            if v in self.labels:
-                label_offset = (
-                    self.labels[v].get_center() - start
+            for v in vertices:
+                start = (
+                    self.dots[v].get_center()
+                    if v in self.dots
+                    else self.layout.get(v)
                 )
 
-                path_lbl = Line(
-                    self.labels[v].get_center(),
-                    target + label_offset,
-                )
+                path = Line(start, target)
 
                 anims.append(
                     MoveAlongPath(
-                        self.labels[v],
-                        path_lbl,
+                        self.dots[v],
+                        path,
                     )
                 )
 
-        self.scene.play(
-            AnimationGroup(*anims),
-            run_time=self.run_time * self.fold_rotate_time_factor,
-            rate_func=smooth,
-        )
+                if v in self.labels:
+                    label_offset = (
+                        self.labels[v].get_center() - start
+                    )
 
-        # Make sure dynamic edges see the exact final positions.
-        for edge, _ in tracked_edges:
-            edge.update(0)
+                    path_lbl = Line(
+                        self.labels[v].get_center(),
+                        target + label_offset,
+                    )
 
-        self._clear_dynamic_incident_edges(
-            tracked_edges
-        )
+                    anims.append(
+                        MoveAlongPath(
+                            self.labels[v],
+                            path_lbl,
+                        )
+                    )
+
+            self.scene.play(
+                AnimationGroup(*anims),
+                run_time=self.run_time * self.fold_rotate_time_factor,
+                rate_func=smooth,
+            )
+
+            # Make sure dynamic edges see the exact final positions.
+            for edge, _ in tracked_edges:
+                edge.update(0)
+
+            self._clear_dynamic_incident_edges(
+                tracked_edges
+            )
 
         # -------------------------------------------------------------
         # 7. Remove the visual copies of dropped vertices
@@ -1667,10 +1968,29 @@ class LiveGraphEngine:
                 FadeOut(VGroup(*fade_targets)),
                 run_time=self.run_time / 2,
             )
+        self._pending_glue = {
+            "vertices": vertices,
+            "survivor": survivor,
+            "drops": drops,
+            "affected_vertices": affected_vertices,
+            "old_edge_mobjects": old_edge_mobjects,
+            "target": target,
+        }
 
-        # -------------------------------------------------------------
-        # 8. Update layout positions
-        # -------------------------------------------------------------
+    def after_glue(
+        self,
+        vertex_map: dict[int, int],
+    ) -> None:
+        if self._pending_glue is None:
+            raise RuntimeError(
+                "after_glue called without a preceding before_glue"
+            )
+
+        pending = self._pending_glue
+
+        survivor = pending["survivor"]
+        drops = pending["drops"]
+        target = pending["target"]
 
         self.layout.positions[survivor] = np.array(
             target,
@@ -1687,78 +2007,543 @@ class LiveGraphEngine:
             self.dots.pop(v, None)
             self.labels.pop(v, None)
 
-        # -------------------------------------------------------------
-        # 9. Perform the actual mathematical graph operation
-        # -------------------------------------------------------------
-
-        self.graph.glue(vertices)
-
-        # -------------------------------------------------------------
-        # 10. Renumber layout/dot/label bookkeeping
-        # -------------------------------------------------------------
-
         for removed in sorted(drops, reverse=True):
             self._apply_shift(
                 removed,
                 shift_edges=False,
             )
 
-        # -------------------------------------------------------------
-        # 11. Map the affected OLD vertex numbers to their NEW numbers
-        # -------------------------------------------------------------
-
-        affected_vertices_after_glue = {
-            self._map_vertex_after_glue(
-                vertex,
-                merged=merged,
-                survivor=survivor,
-                drops=drops,
-            )
-            for vertex in affected_vertices
+        affected_vertices = {
+            vertex_map[v]
+            for v in pending["affected_vertices"]
         }
-
-        # Only retain vertices which actually exist after the glue.
-        affected_vertices_after_glue = {
-            vertex
-            for vertex in affected_vertices_after_glue
-            if self.layout.has(vertex)
-        }
-
-        # -------------------------------------------------------------
-        # 12. Reconcile edge bookkeeping
-        #
-        # No visual morphing here. Surviving mobjects keep exactly the
-        # geometry produced during the fold animation.
-        # -------------------------------------------------------------
 
         self._reconcile_edges_after_glue(
-            old_edge_mobjects,
-            vertices=vertices,
+            pending["old_edge_mobjects"],
+            vertices=pending["vertices"],
             survivor=survivor,
             drops=drops,
         )
 
-        # -------------------------------------------------------------
-        # 13. Locally refresh neighbour-direction information
-        #
-        # This replaces the old global _rebuild_angle_slots().
-        # -------------------------------------------------------------
-
         self._refresh_neighbour_angles(
-            affected_vertices_after_glue
+            affected_vertices,
         )
-
-        # -------------------------------------------------------------
-        # 14. Locally reconsider visual curvature
-        #
-        # This is separate from neighbour angles. Curvature changes
-        # affect tangent geometry, but do not change which direction
-        # neighbouring vertices occupy.
-        # -------------------------------------------------------------
 
         self._update_local_curvatures(
-            affected_vertices_after_glue
+            affected_vertices,
         )
+        basepoint = self.graph.basepoint
+        self.dots[basepoint].set_color(YELLOW)
+        if basepoint in self.labels:
+            self.labels[basepoint].set_color(YELLOW)
+        self._pending_glue = None
+
+
+    def after_wedge_expansion(
+        self,
+        other: Graph,
+        vertex: int,
+        other_vertex: int,
+    ) -> None:
+        """
+        Animate the incoming graph fading into the existing graph.
+
+        The incoming graph is initially displaced from its final
+        position. During the animation, it fades in and moves
+        towards the attachment vertex.
+
+        The actual vertex identification is subsequently handled
+        by before_glue() and after_glue().
+        """
+
+        pending = self._pending_wedge
+
+        if pending is None:
+            raise RuntimeError(
+                "Wedge expansion without a preceding before_Wedge."
+            )
+
+        n1 = pending["n1"]
+
+        # ---------------------------------------------------------
+        # 1. Compute a layout for the incoming graph
+        # ---------------------------------------------------------
+
+        nx_graph = other.to_networkx()
+
+        if other.n_verts == 1:
+            raw = {0: np.zeros(2)}
+        else:
+            raw = nx.kamada_kawai_layout(nx_graph)
+
+        # Rescale so that the median edge length agrees with
+        # the existing graph's edge_length.
+
+        edge_lengths = [
+            np.linalg.norm(
+                np.array(raw[u]) - np.array(raw[v])
+            )
+            for u, v in nx_graph.edges()
+            if u != v
+        ]
+
+        median_length = (
+            float(np.median(edge_lengths))
+            if edge_lengths
+            else 1.0
+        )
+
+        scale = (
+            self.edge_length / median_length
+            if median_length > 1e-9
+            else 1.0
+        )
+
+        # ---------------------------------------------------------
+        # 2. Position the incoming graph relative to the
+        #    attachment vertex
+        # ---------------------------------------------------------
+
+        attachment_position = self.layout.get(vertex).copy()
+
+        attachment_raw = np.array(
+            raw[other_vertex],
+            dtype=float,
+        )
+
+        for j in range(other.n_verts):
+
+            p = np.array(raw[j], dtype=float)
+
+            relative_position = (
+                p - attachment_raw
+            ) * scale
+
+            final_position = (
+                attachment_position
+                + np.array([
+                    relative_position[0],
+                    relative_position[1],
+                    0.0,
+                ])
+            )
+
+            # Temporary index in the disjoint union.
+            temporary_index = n1 + j
+
+            self.layout.init_vertex(
+                temporary_index,
+                final_position,
+            )
+
+        # ---------------------------------------------------------
+        # 3. Construct the incoming vertices
+        # ---------------------------------------------------------
+
+        incoming = VGroup()
+
+        for j in range(other.n_verts):
+
+            temporary_index = n1 + j
+
+            if j == other_vertex:
+                # Use the existing attachment vertex.
+                self.dots[temporary_index] = self.dots[vertex]
+                continue
+            
+            dot, lbl = self._make_vertex(
+                temporary_index
+            )
+
+            self.dots[temporary_index] = dot
+
+            incoming.add(dot)
+
+            if lbl is not None:
+                self.labels[temporary_index] = lbl
+                incoming.add(lbl)
+
+        # ---------------------------------------------------------
+        # 4. Construct the incoming edges
+        # ---------------------------------------------------------
+
+        for label in other.mat:
+
+            if label.endswith("^-1"):
+                continue
+
+            for u, v in np.argwhere(other.mat[label]):
+
+                u = int(u)
+                v = int(v)
+
+                temporary_u = n1 + u
+                temporary_v = n1 + v
+
+                key = (
+                    temporary_u,
+                    temporary_v,
+                    label,
+                )
+
+                rad = 0.0
+
+                edge = self._make_edge(
+                    temporary_u,
+                    temporary_v,
+                    label,
+                    rad=rad,
+                )
+
+                if edge is None:
+                    continue
+
+                self.edges[key] = edge
+                self.edge_curvatures[key] = rad
+
+                incoming.add(edge)
+
+        # ---------------------------------------------------------
+        # 5. Choose the initial displacement
+        # ---------------------------------------------------------
+
+        # The incoming graph starts to the right of its
+        # final position and moves towards the attachment.
+
+        displacement = np.array([
+            2.0 * self.edge_length,
+            0.0,
+            0.0,
+        ])
+
+        # ---------------------------------------------------------
+        # 6. Animate the wedge expansion
+        # ---------------------------------------------------------
+
+        self.scene.play(
+            FadeIn(
+                incoming,
+                shift=displacement,
+            ),
+            run_time=self.run_time * 2,
+            rate_func=smooth,
+        )
+
+        # ---------------------------------------------------------
+        # 7. Refresh neighbour directions
+        # ---------------------------------------------------------
+
+        self._refresh_neighbour_angles(
+            set(range(n1, self.graph.n_verts))
+            | {vertex}
+        )
+
+    def after_Wedge(
+        self,
+        other: Graph,
+        vertex: int,
+        other_vertex: int,
+        vertex_map: dict[int, int],
+    ) -> None:
+        """
+        Finish the wedge animation.
+
+        Vertex identification and visual reconciliation have
+        already been handled by the glue observer hooks.
+        """
+
+        if self._pending_wedge is None:
+            raise RuntimeError(
+                "after_Wedge called without before_Wedge."
+            )
+
+        self._pending_wedge = None
+
+    
+    # def glue(
+    #     self,
+    #     vertices: list[int],
+    #     *,
+    #     merge_at: str = "survivor",
+    #     fold_edges: list[tuple[int, int, str]] | None = None,
+    #     flash_phase: bool = False,
+    # ) -> None:
+    #     """
+    #     Glue the given vertices and animate the identification.
+
+    #     The operation proceeds in four stages:
+
+    #     1. Determine the merge target and animate the vertices/incident edges.
+    #     2. Update the mathematical graph and vertex bookkeeping.
+    #     3. Reconcile pre-glue edge keys with the post-glue graph.
+    #     4. Locally refresh neighbour directions and visual curvatures.
+    #     """
+    #     vertices = sorted(set(vertices))
+
+    #     if len(vertices) <= 1:
+    #         return
+
+    #     merged = set(vertices)
+    #     survivor = vertices[0]
+
+    #     # -------------------------------------------------------------
+    #     # 1. Choose the merge target
+    #     # -------------------------------------------------------------
+
+    #     if merge_at == "survivor":
+    #         target = self.layout.get(survivor).copy()
+    #     else:
+    #         target = np.mean(
+    #             [self.layout.get(v) for v in vertices],
+    #             axis=0,
+    #         )
+    #         target = self._resolve_merge_target(
+    #             vertices,
+    #             target,
+    #         )
+
+    #     # -------------------------------------------------------------
+    #     # 2. Highlight the actual fold edges
+    #     # -------------------------------------------------------------
+
+    #     if flash_phase and fold_edges:
+    #         highlighted = [
+    #             self.edges[key]
+    #             for key in fold_edges
+    #             if key in self.edges
+    #         ]
+
+    #         self._flash_edges(
+    #             highlighted,
+    #             self.fold_color,
+    #         )
+
+    #     # -------------------------------------------------------------
+    #     # 3. Determine the local neighbourhood affected by the glue
+    #     #
+    #     # Do this BEFORE changing vertex numbers.
+    #     #
+    #     # We include:
+    #     #   - every vertex being glued;
+    #     #   - every vertex adjacent to one of those vertices.
+    #     #
+    #     # These are exactly the vertices whose neighbour-direction
+    #     # caches can become invalid when the glued vertices move.
+    #     # -------------------------------------------------------------
+
+    #     affected_vertices = set(vertices)
+
+    #     for u, v, _ in self.edges:
+    #         if u in merged or v in merged:
+    #             affected_vertices.add(u)
+    #             affected_vertices.add(v)
+
+    #     # Take a snapshot of the old edge registry before topology changes.
+    #     old_edge_mobjects = dict(self.edges)
+
+    #     # -------------------------------------------------------------
+    #     # 4. Make all incident edges follow the moving vertices
+    #     # -------------------------------------------------------------
+
+    #     moving_vertices = set(vertices)
+
+    #     tracked_edges = self._with_dynamic_incident_edges(
+    #         moving_vertices,
+    #     )
+
+    #     # -------------------------------------------------------------
+    #     # 5. Optional fold alignment
+    #     # -------------------------------------------------------------
+
+    #     if fold_edges:
+    #         rotation_plan = self._fold_rotation_plan(
+    #             vertices,
+    #             fold_edges,
+    #         )
+
+    #         if rotation_plan is not None:
+    #             pivot, rotated_target = rotation_plan
+
+    #             self._run_fold_rotation(
+    #                 vertices,
+    #                 pivot,
+    #                 rotated_target,
+    #             )
+
+    #             target = rotated_target
+
+    #     # -------------------------------------------------------------
+    #     # 6. Animate the actual identification
+    #     # -------------------------------------------------------------
+
+    #     anims = []
+
+    #     for v in vertices:
+    #         start = (
+    #             self.dots[v].get_center()
+    #             if v in self.dots
+    #             else self.layout.get(v)
+    #         )
+
+    #         path = Line(start, target)
+
+    #         anims.append(
+    #             MoveAlongPath(
+    #                 self.dots[v],
+    #                 path,
+    #             )
+    #         )
+
+    #         if v in self.labels:
+    #             label_offset = (
+    #                 self.labels[v].get_center() - start
+    #             )
+
+    #             path_lbl = Line(
+    #                 self.labels[v].get_center(),
+    #                 target + label_offset,
+    #             )
+
+    #             anims.append(
+    #                 MoveAlongPath(
+    #                     self.labels[v],
+    #                     path_lbl,
+    #                 )
+    #             )
+
+    #     self.scene.play(
+    #         AnimationGroup(*anims),
+    #         run_time=self.run_time * self.fold_rotate_time_factor,
+    #         rate_func=smooth,
+    #     )
+
+    #     # Make sure dynamic edges see the exact final positions.
+    #     for edge, _ in tracked_edges:
+    #         edge.update(0)
+
+    #     self._clear_dynamic_incident_edges(
+    #         tracked_edges
+    #     )
+
+    #     # -------------------------------------------------------------
+    #     # 7. Remove the visual copies of dropped vertices
+    #     # -------------------------------------------------------------
+
+    #     drops = [
+    #         v
+    #         for v in vertices
+    #         if v != survivor
+    #     ]
+
+    #     fade_targets = [
+    #         self.dots[v]
+    #         for v in drops
+    #         if v in self.dots
+    #     ]
+
+    #     fade_targets += [
+    #         self.labels[v]
+    #         for v in drops
+    #         if v in self.labels
+    #     ]
+
+    #     if fade_targets:
+    #         self.scene.play(
+    #             FadeOut(VGroup(*fade_targets)),
+    #             run_time=self.run_time / 2,
+    #         )
+
+    #     # -------------------------------------------------------------
+    #     # 8. Update layout positions
+    #     # -------------------------------------------------------------
+
+    #     self.layout.positions[survivor] = np.array(
+    #         target,
+    #         dtype=float,
+    #     )
+
+    #     for v in drops:
+    #         self.layout.merge(
+    #             survivor,
+    #             v,
+    #             at=target,
+    #         )
+
+    #         self.dots.pop(v, None)
+    #         self.labels.pop(v, None)
+
+    #     # -------------------------------------------------------------
+    #     # 9. Perform the actual mathematical graph operation
+    #     # -------------------------------------------------------------
+
+    #     self.graph.glue(vertices)
+
+    #     # -------------------------------------------------------------
+    #     # 10. Renumber layout/dot/label bookkeeping
+    #     # -------------------------------------------------------------
+
+    #     for removed in sorted(drops, reverse=True):
+    #         self._apply_shift(
+    #             removed,
+    #             shift_edges=False,
+    #         )
+
+    #     # -------------------------------------------------------------
+    #     # 11. Map the affected OLD vertex numbers to their NEW numbers
+    #     # -------------------------------------------------------------
+
+    #     affected_vertices_after_glue = {
+    #         self._map_vertex_after_glue(
+    #             vertex,
+    #             merged=merged,
+    #             survivor=survivor,
+    #             drops=drops,
+    #         )
+    #         for vertex in affected_vertices
+    #     }
+
+    #     # Only retain vertices which actually exist after the glue.
+    #     affected_vertices_after_glue = {
+    #         vertex
+    #         for vertex in affected_vertices_after_glue
+    #         if self.layout.has(vertex)
+    #     }
+
+    #     # -------------------------------------------------------------
+    #     # 12. Reconcile edge bookkeeping
+    #     #
+    #     # No visual morphing here. Surviving mobjects keep exactly the
+    #     # geometry produced during the fold animation.
+    #     # -------------------------------------------------------------
+
+    #     self._reconcile_edges_after_glue(
+    #         old_edge_mobjects,
+    #         vertices=vertices,
+    #         survivor=survivor,
+    #         drops=drops,
+    #     )
+
+    #     # -------------------------------------------------------------
+    #     # 13. Locally refresh neighbour-direction information
+    #     #
+    #     # This replaces the old global _rebuild_angle_slots().
+    #     # -------------------------------------------------------------
+
+    #     self._refresh_neighbour_angles(
+    #         affected_vertices_after_glue
+    #     )
+
+    #     # -------------------------------------------------------------
+    #     # 14. Locally reconsider visual curvature
+    #     #
+    #     # This is separate from neighbour angles. Curvature changes
+    #     # affect tangent geometry, but do not change which direction
+    #     # neighbouring vertices occupy.
+    #     # -------------------------------------------------------------
+
+    #     self._update_local_curvatures(
+    #         affected_vertices_after_glue
+    #     )
 
 
     def _final_positive_edge_keys(self) -> set[tuple[int, int, str]]:
@@ -1912,43 +2697,43 @@ class LiveGraphEngine:
             }
         self.layout.renumber_after_removal(removed)
 
-    def fold(self, *, max_iterations: int = 1000) -> None:
-        """
-        Run your Graph.fold, but emit a glue call for each identification
-        so the animation can show them one at a time.
-        """
-        for _ in range(max_iterations):
-            fold_found = False
-            for label in self.graph.mat:
-                if label.endswith("^-1"):
-                    continue
-                for vertex in range(self.graph.n_verts):
-                    R = np.nonzero(self.graph.mat[label][vertex])[0]
-                    if len(R) > 1:
-                        fold_edges = [(vertex, int(x), label) for x in R]
-                        self.glue(
-                            [int(x) for x in R],
-                            merge_at="mean",
-                            fold_edges=fold_edges,
-                            flash_phase=True,
-                        )
-                        fold_found = True
-                        break
-                    R = np.nonzero(self.graph.mat[label][:, vertex])[0]
-                    if len(R) > 1:
-                        fold_edges = [(int(x), vertex, label) for x in R]
-                        self.glue(
-                            [int(x) for x in R],
-                            merge_at="mean",
-                            fold_edges=fold_edges,
-                            flash_phase=True,
-                        )
-                        fold_found = True
-                        break
-                if fold_found:
-                    break 
-            if not fold_found:
-                return
+    # def fold(self, *, max_iterations: int = 1000) -> None:
+    #     """
+    #     Run your Graph.fold, but emit a glue call for each identification
+    #     so the animation can show them one at a time.
+    #     """
+    #     for _ in range(max_iterations):
+    #         fold_found = False
+    #         for label in self.graph.mat:
+    #             if label.endswith("^-1"):
+    #                 continue
+    #             for vertex in range(self.graph.n_verts):
+    #                 R = np.nonzero(self.graph.mat[label][vertex])[0]
+    #                 if len(R) > 1:
+    #                     fold_edges = [(vertex, int(x), label) for x in R]
+    #                     self.glue(
+    #                         [int(x) for x in R],
+    #                         merge_at="mean",
+    #                         fold_edges=fold_edges,
+    #                         flash_phase=True,
+    #                     )
+    #                     fold_found = True
+    #                     break
+    #                 R = np.nonzero(self.graph.mat[label][:, vertex])[0]
+    #                 if len(R) > 1:
+    #                     fold_edges = [(int(x), vertex, label) for x in R]
+    #                     self.glue(
+    #                         [int(x) for x in R],
+    #                         merge_at="mean",
+    #                         fold_edges=fold_edges,
+    #                         flash_phase=True,
+    #                     )
+    #                     fold_found = True
+    #                     break
+    #             if fold_found:
+    #                 break 
+    #         if not fold_found:
+    #             return
 
     # -- camera ----------------------------------------------------------
 
@@ -2055,3 +2840,67 @@ class LiveScene(MovingCameraScene):
             if self.fit_after_each:
                 engine.fit_camera()
             self.wait(0.2)
+
+
+class TestLiveGraph(MovingCameraScene):
+
+    def construct(self):
+
+        G = Graph(["a", "b"])
+
+        engine = LiveGraphEngine(
+            self,
+            G,
+            edge_length=1.2,
+            label_policy="all",
+            run_time=0.7,
+        )
+
+        engine.install()
+
+        self.wait(0.5)
+
+        # ---------------------------------
+        # Test 1: Add an edge
+        # ---------------------------------
+
+        G.add_edge(0, -1, "a")
+
+        self.wait(0.5)
+
+        # ---------------------------------
+        # Test 2: Add another edge
+        # ---------------------------------
+
+        G.add_edge(0, -1, "a")
+
+        self.wait(0.5)
+
+        # ---------------------------------
+        # Test 3: Fold
+        # ---------------------------------
+
+        G.fold()
+
+        self.wait(0.5)
+
+        # ---------------------------------
+        # Test 4: Add disconnected edge
+        # ---------------------------------
+
+        G.add_edge(-1, -1, "b")
+
+        self.wait(0.5)
+
+        # ---------------------------------
+        # Test 5: Wedge another graph
+        # ---------------------------------
+
+        H = Graph(["c"])
+
+        H.add_edge(0, -1, "c")
+        H.add_edge(1, -1, "c")
+
+        G.Wedge(H, 0, 0)
+
+        self.wait(1)
