@@ -233,7 +233,12 @@ class LiveGraphEngine:
                 key = (u, v, label)
                 rad = curvatures.get(key, 0.0)
 
-                edge = self._make_edge(u, v, label, rad=rad)
+                edge = self._all_make_edge(
+                    self.layout.get(u),
+                    self.layout.get(v),
+                    label,
+                    rad=rad,
+                )
 
                 if edge is not None:
                     self.edges[key] = edge
@@ -333,7 +338,13 @@ class LiveGraphEngine:
 
         rad = 0.0
 
-        edge = self._make_edge(u, v, label, rad=rad)
+        edge = self._all_make_edge(
+            self.dots[u].get_center(),
+            self.dots[v].get_center(),
+            label,
+            rad=rad,
+            allow_loop=False,
+        )
 
         if edge is None:
             return
@@ -344,13 +355,14 @@ class LiveGraphEngine:
             p_u = self.dots[u].get_center()
             p_v = self.dots[v].get_center()
 
-            new_edge = self._edge_from_points(
+            new_edge = self._all_make_edge(
                 p_u,
                 p_v,
-                self.grow_color,
+                label,
                 rad=rad,
+                allow_loop=False,
             )
-
+            new_edge.set_color(mob.get_color())
             mob.become(new_edge)
 
         edge.add_updater(update_edge)
@@ -380,9 +392,9 @@ class LiveGraphEngine:
         edge.remove_updater(update_edge)
 
         # Restore the canonical final edge geometry.
-        final_edge = self._make_edge(
-            u,
-            v,
+        final_edge = self._all_make_edge(
+            self.dots[u].get_center(),
+            self.dots[v].get_center(),
             label,
             rad=rad,
         )
@@ -438,10 +450,13 @@ class LiveGraphEngine:
         # --------------------------------------------------
         if not new:
 
-            rad = self._best_curvature(u, v)
+            rad = self._best_curvature(u, v, label)
 
-            edge = self._make_edge(
-                u, v, label, rad=rad
+            edge = self._all_make_edge(
+                self.layout.get(u),
+                self.layout.get(v),
+                label,
+                rad=rad,
             )
 
             if edge is None:
@@ -753,191 +768,96 @@ class LiveGraphEngine:
                 lbl = None
         return dot, lbl
 
-    def _make_edge(
-        self, u: int, v: int, label: str, *, rad: float = 0.0
-    ):
-        p_u = self.layout.get(u)
-        p_v = self.layout.get(v)
+    # def _make_edge(
+    #     self, u: int, v: int, label: str, *, rad: float = 0.0
+    # ):
+    #     p_u = self.layout.get(u)
+    #     p_v = self.layout.get(v)
 
-        if u == v:
-            return self._loop_from_center(
-                p_u,
-                self.edge_color,
-                direction=np.array([1.0, 0.0, 0.0]),
-                side=1.0,
-            )
+    #     if u == v:
+    #         return self._loop_from_center(
+    #             p_u,
+    #             self.edge_color,
+    #             direction=np.array([1.0, 0.0, 0.0]),
+    #             side=1.0,
+    #         )
 
 
-        d = p_v - p_u
-        length = np.linalg.norm(d[:2])
-        if length < 1e-9:
-            return None
-        dir_ = d / length
-        # start = p_u + dir_ * self.vertex_radius
-        # end = p_v - dir_ * self.vertex_radius
-        start = p_u.copy()
-        end = p_v.copy()
+    #     d = p_v - p_u
+    #     length = np.linalg.norm(d[:2])
+    #     if length < 1e-9:
+    #         return None
+    #     dir_ = d / length
+    #     # start = p_u + dir_ * self.vertex_radius
+    #     # end = p_v - dir_ * self.vertex_radius
+    #     start = p_u.copy()
+    #     end = p_v.copy()
 
-        if abs(rad) < 1e-6:
-            return Arrow(
-                start, end, buff=0,
-                tip_length=self.arrow_tip, color=self.edge_color, stroke_width=2,
-            )
-        return CurvedArrow(
-            start, end, angle=rad,
-            tip_length=self.arrow_tip, color=self.edge_color, stroke_width=2,
-        )
+    #     if abs(rad) < 1e-6:
+    #         return Arrow(
+    #             start, end, buff=0,
+    #             tip_length=self.arrow_tip, color=self.edge_color, stroke_width=2,
+    #         )
+    #     return CurvedArrow(
+    #         start, end, angle=rad,
+    #         tip_length=self.arrow_tip, color=self.edge_color, stroke_width=2,
+    #     )
 
-    def _loop_from_center(
-        self,
-        center: np.ndarray,
-        color,
-        *,
-        direction: np.ndarray | None = None,
-        side: float = 1.0,
-    ):
-        """
-        Construct the canonical loop geometry used both during shrinking
-        and after the graph operation has produced an actual self-loop.
-        """
-        center = np.array(center, dtype=float)
 
-        if direction is None:
-            direction = np.array([1.0, 0.0, 0.0])
-        else:
-            direction = np.array(direction, dtype=float)
-
-        direction[2] = 0.0
-        norm = float(np.linalg.norm(direction[:2]))
-
-        if norm < 1e-9:
-            direction = np.array([1.0, 0.0, 0.0])
-        else:
-            direction /= norm
-
-        normal = side * np.array(
-            [-direction[1], direction[0], 0.0]
-        )
-        
-        # start = center + direction * self.vertex_radius
-        # end = center - direction * self.vertex_radius
-
-        # The loop starts and ends at the vertex centre.
-        start = center.copy()
-        end = center.copy()
-
-        # For a cubic approximation to a semicircle, 4/3 is the standard
-        # control-height factor relative to the radius.
-        loop_radius = max(
-            0.45 * self.edge_length,
-            4.0 * self.vertex_radius,
-        )
-        control_height = (4.0 / 3.0) * loop_radius
-
-        side_spread = 0.35 * self.edge_length
-
-        control_1 = (
-            start
-            - direction * side_spread
-            + normal * control_height
-        )
-
-        control_2 = (
-            end
-            + direction * side_spread
-            + normal * control_height
-        )
-
-        loop = CubicBezier(
-            start,
-            control_1,
-            control_2,
-            end,
-            color=color,
-            stroke_width=2,
-        )
-        # loop.add_tip(tip_length=self.arrow_tip)
-
-        return loop
-
-    def _edge_from_points(
+    def _all_make_edge(
         self,
         p_u: np.ndarray,
         p_v: np.ndarray,
-        color,
+        label: str,
         *,
         rad: float = 0.0,
-    ):
-        """
-        Temporary edge between arbitrary points, preserving curvature. Can completely replace with _shrinking_edge...
-        """
-        d = p_v - p_u
-        length = float(np.linalg.norm(d[:2]))
-
-        if length < 1e-6:
-            return Line(
-                p_u,
-                p_u + np.array([1e-3, 0.0, 0.0]),
-                color=color,
-                stroke_width=2,
-            )
-
-        if length <= 2.0 * self.vertex_radius + 1e-6:
-            return Line(
-                p_u,
-                p_v,
-                color=color,
-                stroke_width=2,
-            )
-
-        dir_ = d / length
-        # start = p_u + dir_ * self.vertex_radius
-        # end = p_v - dir_ * self.vertex_radius
-        start = p_u.copy()
-        end = p_v.copy()
-
-        if abs(rad) < 1e-6:
-            return Arrow(
-                start,
-                end,
-                buff=0,
-                tip_length=self.arrow_tip,
-                color=color,
-                stroke_width=2,
-            )
-
-        return CurvedArrow(
-            start,
-            end,
-            angle=rad,
-            tip_length=self.arrow_tip,
-            color=color,
-            stroke_width=2,
-        )
-
-    def _shrinking_edge_from_points(
-        self,
-        p_u: np.ndarray,
-        p_v: np.ndarray,
-        color,
-        *,
-        rad: float,
-        initial_length: float,
-        initial_direction: np.ndarray,
+        initial_direction: np.ndarray | None = None,
+        allow_loop: bool = True,
         loop_start_ratio: float = 0.75,
     ):
         """
-        Construct an edge whose absolute curvature increases when its
-        endpoint distance shrinks.
+        Construct an edge as a single cubic Bezier curve.
 
-        This rule is independent of why the edge is shrinking. If its
-        endpoint distance reaches zero, the edge becomes a loop.
+        Curvature depends on the current endpoint distance relative to
+        self.edge_length.
+
+        Parameters
+        ----------
+        p_u, p_v : np.ndarray
+            Current positions of the endpoints.
+
+        label : str
+            Label for the edge.
+
+
+        rad : float
+            Signed curvature parameter for ordinary edges.
+
+        initial_direction : np.ndarray, optional
+            Original edge direction. Used to preserve orientation when
+            the endpoints approach each other.
+
+        allow_loop : bool, default=True
+            Whether additional loop curvature is allowed to develop.
+            Set to False when animating the growth of a new edge.
+
+        loop_start_ratio : float, default=0.75
+            Fraction of self.edge_length below which additional
+            loop curvature begins developing.
         """
+
         p_u = np.array(p_u, dtype=float)
         p_v = np.array(p_v, dtype=float)
 
         chord = p_v - p_u
         current_length = float(np.linalg.norm(chord[:2]))
+
+        # --------------------------------------------------
+        # 1. Determine the edge direction
+        # --------------------------------------------------
+
+        if initial_direction is None:
+            initial_direction = chord.copy()
 
         direction = np.array(initial_direction, dtype=float)
         direction[2] = 0.0
@@ -949,86 +869,51 @@ class LiveGraphEngine:
         else:
             direction /= direction_norm
 
-        # Keep the current chord orientation while it is numerically
-        # meaningful. Near zero, retain the remembered orientation so
-        # the curve cannot flip unpredictably.
         if current_length > 1e-5:
             current_direction = chord / current_length
         else:
             current_direction = direction
 
-        # Select a stable side for the bulge. Preserve the sign of an
-        # existing curvature; straight edges consistently bend left.
+        # --------------------------------------------------
+        # 2. Determine curvature orientation
+        # --------------------------------------------------
+
         side = 1.0 if rad < 0.0 else -1.0
 
-        current_normal = side * np.array(
-            [-current_direction[1], current_direction[0], 0.0]
-        )
+        normal = side * np.array([
+            -current_direction[1],
+            current_direction[0],
+            0.0,
+        ])
+        normal_norm = float(np.linalg.norm(normal[:2]))
+        
+        normal /= normal_norm
+        # final_normal = side * np.array([
+        #     -direction[1],
+        #     direction[0],
+        #     0.0,
+        # ])
 
-        final_normal = side * np.array(
-            [-direction[1], direction[0], 0.0]
-        )
+        # --------------------------------------------------
+        # 3. Determine loop progression
+        # --------------------------------------------------
 
-        if initial_length < 1e-9:
-            loop_progress = 1.0
-        else:
-            length_ratio = current_length / initial_length
+        if allow_loop:
+            length_ratio = current_length / self.edge_length
 
-            # No additional loop curvature while the edge remains at
-            # least loop_start_ratio of its original length.
-            loop_progress = np.clip(
-                (loop_start_ratio - length_ratio) / loop_start_ratio,
+            loop_progress = smooth(float(np.clip(
+                (loop_start_ratio - length_ratio)
+                / loop_start_ratio,
                 0.0,
                 1.0,
-            )
+            )))
+        else:
+            loop_progress = 0.0
 
-            # Smooth the transition so curvature does not suddenly start.
-            loop_progress = smooth(float(loop_progress))
+        # --------------------------------------------------
+        # 4. Compute curvature
+        # --------------------------------------------------
 
-        # midpoint = 0.5 * (p_u + p_v)
-
-        # # Ordinary trimmed endpoints.
-        # if current_length > 2.0 * self.vertex_radius + 1e-6:
-        #     ordinary_start = (
-        #         p_u + current_direction * self.vertex_radius
-        #     )
-        #     ordinary_end = (
-        #         p_v - current_direction * self.vertex_radius
-        #     )
-        # else:
-        #     # Once the dots overlap, ordinary trimmed endpoints would
-        #     # reverse order. Collapse them toward the midpoint instead.
-        #     half_visible = max(
-        #         0.5 * current_length - self.vertex_radius,
-        #         0.0,
-        #     )
-        #     ordinary_start = (
-        #         midpoint - current_direction * half_visible
-        #     )
-        #     ordinary_end = (
-        #         midpoint + current_direction * half_visible
-        #     )
-
-        # # Final loop endpoints. At loop_progress == 1 these lie on
-        # # opposite sides of the merged vertex.
-        # loop_start = midpoint + direction * self.vertex_radius
-        # loop_end = midpoint - direction * self.vertex_radius
-
-        # start = (
-        #     (1.0 - loop_progress) * ordinary_start
-        #     + loop_progress * loop_start
-        # )
-        # end = (
-        #     (1.0 - loop_progress) * ordinary_end
-        #     + loop_progress * loop_end
-        # )
-
-        start = p_u.copy()
-        end = p_v.copy()
-
-        # Approximate the original CurvedArrow bulge. The important point
-        # is that the final loop bulge is an absolute distance and
-        # therefore does not collapse with the chord.
         original_bulge = (
             0.5
             * current_length
@@ -1039,6 +924,7 @@ class LiveGraphEngine:
             0.45 * self.edge_length,
             4.0 * self.vertex_radius,
         )
+
         final_control_height = (4.0 / 3.0) * loop_radius
 
         bulge = (
@@ -1046,24 +932,16 @@ class LiveGraphEngine:
             + loop_progress * final_control_height
         )
 
-        # Rotate the normal smoothly toward its stable final orientation.
-        normal = (
-            (1.0 - loop_progress) * current_normal
-            + loop_progress * final_normal
-        )
+        # --------------------------------------------------
+        # 5. Compute Bezier control points
+        # --------------------------------------------------
 
-        normal_norm = float(np.linalg.norm(normal[:2]))
+        start = p_u.copy()
+        end = p_v.copy()
 
-        if normal_norm < 1e-9:
-            normal = final_normal
-        else:
-            normal /= normal_norm
-
-        # When the edge is long, the controls follow the chord. When it
-        # becomes a loop, they settle above the final loop endpoints.
         side_spread = 0.35 * self.edge_length
-        ordinary_chord_control = 0.35 * (end - start)
 
+        ordinary_chord_control = 0.35 * chord
         loop_chord_control = direction * side_spread
 
         control_1 = (
@@ -1080,17 +958,323 @@ class LiveGraphEngine:
             + normal * bulge
         )
 
-        curve = CubicBezier(
+        # --------------------------------------------------
+        # 6. Construct the curve
+        # --------------------------------------------------
+
+        return CubicBezier(
             start,
             control_1,
             control_2,
             end,
-            color=color,
+            color=self.edge_color,
             stroke_width=2,
         )
-        # curve.add_tip(tip_length=self.arrow_tip)
 
-        return curve
+
+    # def _loop_from_center(
+    #     self,
+    #     center: np.ndarray,
+    #     color,
+    #     *,
+    #     direction: np.ndarray | None = None,
+    #     side: float = 1.0,
+    # ):
+    #     """
+    #     Construct the canonical loop geometry used both during shrinking
+    #     and after the graph operation has produced an actual self-loop.
+    #     """
+    #     center = np.array(center, dtype=float)
+
+    #     if direction is None:
+    #         direction = np.array([1.0, 0.0, 0.0])
+    #     else:
+    #         direction = np.array(direction, dtype=float)
+
+    #     direction[2] = 0.0
+    #     norm = float(np.linalg.norm(direction[:2]))
+
+    #     if norm < 1e-9:
+    #         direction = np.array([1.0, 0.0, 0.0])
+    #     else:
+    #         direction /= norm
+
+    #     normal = side * np.array(
+    #         [-direction[1], direction[0], 0.0]
+    #     )
+        
+    #     # start = center + direction * self.vertex_radius
+    #     # end = center - direction * self.vertex_radius
+
+    #     # The loop starts and ends at the vertex centre.
+    #     start = center.copy()
+    #     end = center.copy()
+
+    #     # For a cubic approximation to a semicircle, 4/3 is the standard
+    #     # control-height factor relative to the radius.
+    #     loop_radius = max(
+    #         0.45 * self.edge_length,
+    #         4.0 * self.vertex_radius,
+    #     )
+    #     control_height = (4.0 / 3.0) * loop_radius
+
+    #     side_spread = 0.35 * self.edge_length
+
+    #     control_1 = (
+    #         start
+    #         - direction * side_spread
+    #         + normal * control_height
+    #     )
+
+    #     control_2 = (
+    #         end
+    #         + direction * side_spread
+    #         + normal * control_height
+    #     )
+
+    #     loop = CubicBezier(
+    #         start,
+    #         control_1,
+    #         control_2,
+    #         end,
+    #         color=color,
+    #         stroke_width=2,
+    #     )
+    #     # loop.add_tip(tip_length=self.arrow_tip)
+
+    #     return loop
+
+    # def _edge_from_points(
+    #     self,
+    #     p_u: np.ndarray,
+    #     p_v: np.ndarray,
+    #     color,
+    #     *,
+    #     rad: float = 0.0,
+    # ):
+    #     """
+    #     Temporary edge between arbitrary points, preserving curvature. Can completely replace with _shrinking_edge...
+    #     """
+    #     d = p_v - p_u
+    #     length = float(np.linalg.norm(d[:2]))
+
+    #     if length < 1e-6:
+    #         return Line(
+    #             p_u,
+    #             p_u + np.array([1e-3, 0.0, 0.0]),
+    #             color=color,
+    #             stroke_width=2,
+    #         )
+
+    #     if length <= 2.0 * self.vertex_radius + 1e-6:
+    #         return Line(
+    #             p_u,
+    #             p_v,
+    #             color=color,
+    #             stroke_width=2,
+    #         )
+
+    #     dir_ = d / length
+    #     # start = p_u + dir_ * self.vertex_radius
+    #     # end = p_v - dir_ * self.vertex_radius
+    #     start = p_u.copy()
+    #     end = p_v.copy()
+
+    #     if abs(rad) < 1e-6:
+    #         return Arrow(
+    #             start,
+    #             end,
+    #             buff=0,
+    #             tip_length=self.arrow_tip,
+    #             color=color,
+    #             stroke_width=2,
+    #         )
+
+    #     return CurvedArrow(
+    #         start,
+    #         end,
+    #         angle=rad,
+    #         tip_length=self.arrow_tip,
+    #         color=color,
+    #         stroke_width=2,
+    #     )
+
+    # def _shrinking_edge_from_points(
+    #     self,
+    #     p_u: np.ndarray,
+    #     p_v: np.ndarray,
+    #     color,
+    #     *,
+    #     rad: float,
+    #     initial_length: float,
+    #     initial_direction: np.ndarray,
+    #     loop_start_ratio: float = 0.75,
+    # ):
+    #     """
+    #     Construct an edge whose absolute curvature increases when its
+    #     endpoint distance shrinks.
+
+    #     This rule is independent of why the edge is shrinking. If its
+    #     endpoint distance reaches zero, the edge becomes a loop.
+    #     """
+    #     p_u = np.array(p_u, dtype=float)
+    #     p_v = np.array(p_v, dtype=float)
+
+    #     chord = p_v - p_u
+    #     current_length = float(np.linalg.norm(chord[:2]))
+
+    #     direction = np.array(initial_direction, dtype=float)
+    #     direction[2] = 0.0
+
+    #     direction_norm = float(np.linalg.norm(direction[:2]))
+
+    #     if direction_norm < 1e-9:
+    #         direction = np.array([1.0, 0.0, 0.0])
+    #     else:
+    #         direction /= direction_norm
+
+    #     # Keep the current chord orientation while it is numerically
+    #     # meaningful. Near zero, retain the remembered orientation so
+    #     # the curve cannot flip unpredictably.
+    #     if current_length > 1e-5:
+    #         current_direction = chord / current_length
+    #     else:
+    #         current_direction = direction
+
+    #     # Select a stable side for the bulge. Preserve the sign of an
+    #     # existing curvature; straight edges consistently bend left.
+    #     side = 1.0 if rad < 0.0 else -1.0
+
+    #     current_normal = side * np.array(
+    #         [-current_direction[1], current_direction[0], 0.0]
+    #     )
+
+    #     final_normal = side * np.array(
+    #         [-direction[1], direction[0], 0.0]
+    #     )
+
+    #     if initial_length < 1e-9:
+    #         loop_progress = 1.0
+    #     else:
+    #         length_ratio = current_length / initial_length
+
+    #         # No additional loop curvature while the edge remains at
+    #         # least loop_start_ratio of its original length.
+    #         loop_progress = np.clip(
+    #             (loop_start_ratio - length_ratio) / loop_start_ratio,
+    #             0.0,
+    #             1.0,
+    #         )
+
+    #         # Smooth the transition so curvature does not suddenly start.
+    #         loop_progress = smooth(float(loop_progress))
+
+    #     # midpoint = 0.5 * (p_u + p_v)
+
+    #     # # Ordinary trimmed endpoints.
+    #     # if current_length > 2.0 * self.vertex_radius + 1e-6:
+    #     #     ordinary_start = (
+    #     #         p_u + current_direction * self.vertex_radius
+    #     #     )
+    #     #     ordinary_end = (
+    #     #         p_v - current_direction * self.vertex_radius
+    #     #     )
+    #     # else:
+    #     #     # Once the dots overlap, ordinary trimmed endpoints would
+    #     #     # reverse order. Collapse them toward the midpoint instead.
+    #     #     half_visible = max(
+    #     #         0.5 * current_length - self.vertex_radius,
+    #     #         0.0,
+    #     #     )
+    #     #     ordinary_start = (
+    #     #         midpoint - current_direction * half_visible
+    #     #     )
+    #     #     ordinary_end = (
+    #     #         midpoint + current_direction * half_visible
+    #     #     )
+
+    #     # # Final loop endpoints. At loop_progress == 1 these lie on
+    #     # # opposite sides of the merged vertex.
+    #     # loop_start = midpoint + direction * self.vertex_radius
+    #     # loop_end = midpoint - direction * self.vertex_radius
+
+    #     # start = (
+    #     #     (1.0 - loop_progress) * ordinary_start
+    #     #     + loop_progress * loop_start
+    #     # )
+    #     # end = (
+    #     #     (1.0 - loop_progress) * ordinary_end
+    #     #     + loop_progress * loop_end
+    #     # )
+
+    #     start = p_u.copy()
+    #     end = p_v.copy()
+
+    #     # Approximate the original CurvedArrow bulge. The important point
+    #     # is that the final loop bulge is an absolute distance and
+    #     # therefore does not collapse with the chord.
+    #     original_bulge = (
+    #         0.5
+    #         * current_length
+    #         * np.tan(abs(rad) / 2.0)
+    #     )
+
+    #     loop_radius = max(
+    #         0.45 * self.edge_length,
+    #         4.0 * self.vertex_radius,
+    #     )
+    #     final_control_height = (4.0 / 3.0) * loop_radius
+
+    #     bulge = (
+    #         (1.0 - loop_progress) * original_bulge
+    #         + loop_progress * final_control_height
+    #     )
+
+    #     # Rotate the normal smoothly toward its stable final orientation.
+    #     normal = (
+    #         (1.0 - loop_progress) * current_normal
+    #         + loop_progress * final_normal
+    #     )
+
+    #     normal_norm = float(np.linalg.norm(normal[:2]))
+
+    #     if normal_norm < 1e-9:
+    #         normal = final_normal
+    #     else:
+    #         normal /= normal_norm
+
+    #     # When the edge is long, the controls follow the chord. When it
+    #     # becomes a loop, they settle above the final loop endpoints.
+    #     side_spread = 0.35 * self.edge_length
+    #     ordinary_chord_control = 0.35 * (end - start)
+
+    #     loop_chord_control = direction * side_spread
+
+    #     control_1 = (
+    #         start
+    #         + (1.0 - loop_progress) * ordinary_chord_control
+    #         - loop_progress * loop_chord_control
+    #         + normal * bulge
+    #     )
+
+    #     control_2 = (
+    #         end
+    #         - (1.0 - loop_progress) * ordinary_chord_control
+    #         + loop_progress * loop_chord_control
+    #         + normal * bulge
+    #     )
+
+    #     curve = CubicBezier(
+    #         start,
+    #         control_1,
+    #         control_2,
+    #         end,
+    #         color=color,
+    #         stroke_width=2,
+    #     )
+    #     # curve.add_tip(tip_length=self.arrow_tip)
+
+    #     return curve
 
     def _temporary_edge_color(
         self,
@@ -1458,23 +1642,14 @@ class LiveGraphEngine:
             )
 
             initial_chord = initial_p_v - initial_p_u
-            initial_length = float(
-                np.linalg.norm(initial_chord[:2])
-            )
 
-            if initial_length > 1e-9:
-                initial_direction = initial_chord / initial_length
-            else:
-                initial_direction = np.array(
-                    [1.0, 0.0, 0.0]
-                )
+            initial_direction = initial_chord.copy()
 
             def updater(
                 mob,
                 *,
                 ekey=key,
                 erad=rad,
-                original_length=initial_length,
                 original_direction=initial_direction,
             ):
                 a, b, _ = ekey
@@ -1493,15 +1668,14 @@ class LiveGraphEngine:
 
                 color = mob.get_color()
 
-                new_edge = self._shrinking_edge_from_points(
+                new_edge = self._all_make_edge(
                     p_a,
                     p_b,
-                    color,
+                    "label",
                     rad=erad,
-                    initial_length=original_length,
                     initial_direction=original_direction,
                 )
-
+                new_edge.set_color(color)
                 mob.become(new_edge)
 
             edge.add_updater(updater)
@@ -1526,32 +1700,52 @@ class LiveGraphEngine:
             self.labels[v] = lbl
             anims.append(GrowFromPoint(lbl, parent_pos))
         self.scene.play(AnimationGroup(*anims), run_time=self.run_time)
-    def _tangent_direction(self, a: int, b: int, rad: float, at: int) -> np.ndarray:
+    def _tangent_direction(
+        self,
+        a: int,
+        b: int,
+        rad: float,
+        at: int,
+    ) -> np.ndarray:
         """
-        Unit tangent direction of the arc a -> b with curvature rad,
-        evaluated at endpoint ``at`` (which must be ``a`` or ``b``).
+        Return the unit tangent of the cubic Bezier edge a -> b.
 
-        At ``a``: direction the arc leaves a.
-        At ``b``: direction the arc enters b.
+        At a, the tangent points away from a.
+        At b, the tangent points towards b.
         """
-        p_a = self.layout.get(a)
-        p_b = self.layout.get(b)
-        chord = p_b - p_a
-        length = float(np.linalg.norm(chord[:2]))
-        if length < 1e-9:
-            return np.zeros(2)
+        if at not in (a, b):
+            raise ValueError("at must be an endpoint of the edge")
 
-        perp = np.array([-chord[1], chord[0]]) / length
-        control_2d = (p_a[:2] + p_b[:2]) / 2 + rad * length * perp
+        curve = self._all_make_edge(
+            self.layout.get(a),
+            self.layout.get(b),
+            "",
+            rad=rad,
+        )
+
+        points = curve.get_points()
 
         if at == a:
-            d = control_2d - p_a[:2]
+            direction = points[1] - points[0]
         else:
-            d = p_b[:2] - control_2d
-        n = float(np.linalg.norm(d))
-        return d / n if n > 1e-9 else np.zeros(2)
+            direction = points[-2] - points[-1]
 
-    def _min_endpoint_gap(self, u: int, v: int, rad: float) -> float:
+        direction = direction[:2]
+
+        norm = float(np.linalg.norm(direction))
+
+        if norm < 1e-9:
+            return np.zeros(2)
+
+        return direction / norm
+
+    def _min_endpoint_gap(
+        self,
+        u: int,
+        v: int,
+        rad: float,
+        label: str,
+    ) -> float:        
         """
         Smallest angular gap between the proposed arc (u, v, rad) and any
         existing edge incident to u or v, measured at the shared vertex.
@@ -1566,12 +1760,14 @@ class LiveGraphEngine:
         min_gap = float("inf")
 
         # --- At u: other outgoing edges from u ---
-        for label in self.graph.mat:
-            if label.endswith("^-1"):
+        for other_label in self.graph.mat:
+            if other_label.endswith("^-1"):
                 continue
-            for w_arr in np.nonzero(self.graph.mat[label][u])[0]:
+            for w_arr in np.nonzero(self.graph.mat[other_label][u])[0]:
                 w = int(w_arr)
                 if w == u:
+                    continue
+                if w==v and other_label==label: #This avoids comparing the edge to itself.
                     continue
                 other = self._tangent_direction(u, w, 0.0, at=u)
                 gap = float(np.arccos(np.clip(np.dot(dir_u, other), -1.0, 1.0)))
@@ -1579,36 +1775,40 @@ class LiveGraphEngine:
 
         # --- At u: other incoming edges to u ---
 
-        for label in self.graph.mat:
-                    if label.endswith("^-1"):
-                        continue
-                    for w_arr in np.nonzero(self.graph.mat[label][:,u])[0]:
-                        w = int(w_arr)
-                        if w == u:
-                            continue
-                        other = self._tangent_direction(u, w, 0.0, at=u)
-                        gap = float(np.arccos(np.clip(np.dot(dir_u, other), -1.0, 1.0)))
-                        min_gap = min(min_gap, gap)
+        for other_label in self.graph.mat:
+            if other_label.endswith("^-1"):
+                continue
+            for w_arr in np.nonzero(self.graph.mat[other_label][:,u])[0]:
+                w = int(w_arr)
+                if w == u:
+                    continue
+                
+                other = self._tangent_direction(w, u, 0.0, at=u)
+                gap = float(np.arccos(np.clip(np.dot(dir_u, other), -1.0, 1.0)))
+                min_gap = min(min_gap, gap)
 
         # --- At v: outgoing edges from v ---
-        for label in self.graph.mat:
-            if label.endswith("^-1"):
+        for other_label in self.graph.mat:
+            if other_label.endswith("^-1"):
                 continue
-            for w_arr in np.nonzero(self.graph.mat[label][v])[0]:
+            for w_arr in np.nonzero(self.graph.mat[other_label][v])[0]:
                 w = int(w_arr)
                 if w == v:
                     continue
+                
                 other = self._tangent_direction(v, w, 0.0, at=v)
                 gap = float(np.arccos(np.clip(np.dot(dir_v, other), -1.0, 1.0)))
                 min_gap = min(min_gap, gap)
 
         # --- At v: incoming edges to v ---
-        for label in self.graph.mat:
-            if label.endswith("^-1"):
+        for other_label in self.graph.mat:
+            if other_label.endswith("^-1"):
                 continue
-            for w_arr in np.nonzero(self.graph.mat[label][:, v])[0]:
+            for w_arr in np.nonzero(self.graph.mat[other_label][:, v])[0]:
                 w = int(w_arr)
                 if w == v:
+                    continue
+                if w==u and other_label==label: #This avoids comparing the edge to itself.
                     continue
                 other = self._tangent_direction(w, v, 0.0, at=v)
                 gap = float(np.arccos(np.clip(np.dot(dir_v, other), -1.0, 1.0)))
@@ -1620,6 +1820,7 @@ class LiveGraphEngine:
         self,
         u: int,
         v: int,
+        label: str,
         *,
         min_gap: float = np.pi / 12,       # 15 degrees
         candidates=(-0.35, -0.25, -0.15, 0.0, 0.15, 0.25, 0.35),
@@ -1632,14 +1833,14 @@ class LiveGraphEngine:
         without trying the curved candidates.
         """
         best_rad = 0.0
-        best_gap = self._min_endpoint_gap(u, v, 0.0)
+        best_gap = self._min_endpoint_gap(u, v, 0.0, label)
         if best_gap >= min_gap:
             return 0.0
 
         for rad in candidates:
             if abs(rad) < 1e-6:
                 continue
-            gap = self._min_endpoint_gap(u, v, rad)
+            gap = self._min_endpoint_gap(u, v, rad, label)
             if gap > best_gap:
                 best_gap = gap
                 best_rad = rad
@@ -1674,6 +1875,7 @@ class LiveGraphEngine:
             new_rad = self._best_curvature(
                 u,
                 v,
+                label
             )
 
             if abs(new_rad - old_rad) < 1e-6:
@@ -1681,12 +1883,13 @@ class LiveGraphEngine:
 
             edge = self.edges[key]
 
-            target = self._make_edge(
-                u,
-                v,
+            target = self._all_make_edge(
+                self.layout.get(u),
+                self.layout.get(v),
                 label,
                 rad=new_rad,
             )
+            target.set_color(edge.get_color())
 
             if target is None:
                 continue
@@ -2188,9 +2391,9 @@ class LiveGraphEngine:
 
                 rad = 0.0
 
-                edge = self._make_edge(
-                    temporary_u,
-                    temporary_v,
+                edge = self._all_make_edge(
+                    self.layout.get(temporary_u),
+                    self.layout.get(temporary_v),
                     label,
                     rad=rad,
                 )
@@ -2664,8 +2867,11 @@ class LiveGraphEngine:
                 continue
             for u, v in np.argwhere(self.graph.mat[label]):
                 u, v = int(u), int(v)
-                edge = self._make_edge(
-                    u, v, label, rad=curvatures.get((u, v, label), 0.0)
+                edge = self._all_make_edge(
+                    self.layout.get(u),
+                    self.layout.get(v),
+                    label,
+                    rad=curvatures.get((u, v, label), 0.0),
                 )
                 if edge is None:
                     continue
