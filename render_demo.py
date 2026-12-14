@@ -8,9 +8,11 @@ Render with:
 Use -qm or -qh for higher quality once the animation looks right.
 """
 
-from stallings_amalgams.manim_live import LiveScene
+from manim import MovingCameraScene
 
-
+from stallings_amalgams.manim_live import LiveGraphEngine, LiveScene
+from stallings_amalgams.groups import get_Cayley
+from stallings_amalgams.graph import Graph
 class GrowDemo(LiveScene):
     """Grow the Cayley graph of Z/2 * Z/3 step by step."""
 
@@ -52,3 +54,32 @@ class FoldDemo(LiveScene):
         yield lambda e: e.add_edge(0, -1, "b")
         yield lambda e: e.add_edge(1, 2, "b")
         yield lambda e: e.fold()
+
+class CayleyDemo(MovingCameraScene):
+
+    def construct(self):
+
+        def install_observer(G: Graph) -> None:
+            engine = LiveGraphEngine(
+                self,
+                G,
+                edge_length=1.5,
+                label_policy="none",
+                run_time=0.5,
+            )
+
+            engine.install()
+
+        G, complete = get_Cayley(
+            ["a", "b"],
+            [
+                ["a", "a"],
+                ["b", "b", "b"],
+                ["a", "b", "a", "b^-1"],
+            ],
+            observer_factory=install_observer,
+            timeout=30.0,
+        )
+
+        self.wait(1)
+        print(complete)

@@ -1,10 +1,11 @@
 # groups.py
 import time
-from stallings_amalgams.graph import Graph
+from stallings_amalgams.graph import Graph, GraphObserver
 from stallings_amalgams.presentation import Presentation 
 from stallings_amalgams.reidemeister_schreier import simplify_presentation
 from stallings_amalgams.words import inverse_label
 import numpy as np
+from collections.abc import Callable
 
 
 
@@ -172,7 +173,9 @@ def semidirect_product(G1: Graph, G2:Graph, action: dict[str, dict[str, list[str
 def get_Cayley(
     generators: list[str],
     relators: list[list[str]],
-    timeout : float = 1800.0
+    timeout : float = 1800.0,
+    observer_factory: Callable[[Graph], None] | None = None,
+
 ) -> tuple[Graph,bool]:
     """
     Attempt to build the Cayley graph of the group presented by
@@ -241,6 +244,8 @@ def get_Cayley(
         Gtemp.add_edge(Gtemp.n_verts-1,0,r[-1])
 
     G = Graph(generators)
+    if observer_factory is not None:
+        observer_factory(G)
     while True:
         complete = True
         for v in range(G.n_verts):
@@ -248,17 +253,19 @@ def get_Cayley(
                 if not G.mat[label][v].any():
                     complete = False
                     G.add_edge(v,-1,label)
-                    for j in range(Gtemp.n_verts):
-                        G.Wedge(Gtemp,G.n_verts-1,j)
+                    G.Wedge(Gtemp,G.n_verts-1,0)
+                    G.fold()
 
         if complete:
             return G, True
         
-        if v % 64 == 0 and time.monotonic() > deadline:
+        if time.monotonic() > deadline:
             return G, False
         
         G.fold()
-        
+
+
+
 
             
             
