@@ -66,12 +66,30 @@ class IncrementalLayout:
             position = np.zeros(3)
         self.positions[v] = np.array(position, dtype=float)
 
-    def place_new(self, v: int, parent: int) -> np.ndarray:
+    def place_new(self, v: int, parent: int,*,min_distance_factor: float = 0.1) -> np.ndarray:
         """Choose a position for v as a neighbour of parent."""
         p = self.positions[parent]
         theta = self._choose_angle(parent)
         offset = self.edge_length * np.array([np.cos(theta), np.sin(theta), 0.0])
-        self.positions[v] = p + offset
+        candidate = p + offset
+        min_distance = self.edge_length * min_distance_factor
+        collision = any(
+            np.linalg.norm(candidate - position) < min_distance
+            for position in self.positions.values()
+        )
+        factor = 0.5
+        while collision:
+            if np.linalg.norm(offset) < 1e-6:
+                offset = (self.edge_length+0.1) * np.array([np.cos(theta), np.sin(theta), 0.0])
+                candidate = p + offset
+                break
+            offset = factor * offset
+            candidate = p + offset
+            collision = any(
+                np.linalg.norm(candidate - position) < min_distance
+                for position in self.positions.values()
+            )
+        self.positions[v] = candidate
         self._neighbour_angles.setdefault(parent, []).append(theta)
         self._neighbour_angles.setdefault(v, []).append((theta + np.pi) % (2 * np.pi))
 
@@ -173,7 +191,8 @@ class LiveGraphEngine:
         vertex_radius: float = 0.06,
         arrow_tip: float = 0.12,
         run_time: float = 0.5,
-        label_policy: str = "basepoint",   # "all" | "basepoint" | "none"
+        label_policy: str = "basepoint",   # "all" | "basepoint" | "none",
+        bent: bool = True,
         font_size: int = 16,
         edge_color=GREY,
         grow_color=GREEN,
@@ -199,6 +218,7 @@ class LiveGraphEngine:
         self.phase_hold_time = phase_hold_time
         self.phase_fade_time = phase_fade_time
         self.fold_rotate_time_factor = fold_rotate_time_factor
+        self.bent = bent
         self._pending_wedge = None
         self._pending_glue = None
         self.auto_camera = auto_camera
@@ -766,7 +786,7 @@ class LiveGraphEngine:
         initial_direction: np.ndarray | None = None,
         allow_loop: bool = True,
         loop_start_ratio: float = 0.75,
-    ):
+    ) -> CubicBezier | None:
         """
         Construct an edge as a single cubic Bezier curve.
 
@@ -797,7 +817,7 @@ class LiveGraphEngine:
             Fraction of self.edge_length below which additional
             loop curvature begins developing.
         """
-
+        bent = self.bent
         p_u = np.array(p_u, dtype=float)
         p_v = np.array(p_v, dtype=float)
 
@@ -861,6 +881,8 @@ class LiveGraphEngine:
             )))
         else:
             loop_progress = 0.0
+        if loop_progress ==1:
+            bent = True
 
         # --------------------------------------------------
         # 4. Compute curvature
@@ -883,6 +905,7 @@ class LiveGraphEngine:
             (1.0 - loop_progress) * original_bulge
             + loop_progress * final_control_height
         )
+        
 
         # --------------------------------------------------
         # 5. Compute Bezier control points
@@ -896,19 +919,31 @@ class LiveGraphEngine:
         ordinary_chord_control = 0.35 * chord
         loop_chord_control = direction * side_spread
 
-        control_1 = (
-            start
-            + (1.0 - loop_progress) * ordinary_chord_control
-            - loop_progress * loop_chord_control
-            + normal * bulge
-        )
+        if not bent:
+            control_1 = (
+                start
+                +  ordinary_chord_control
+            )
+            
+            control_2 = (
+                end
+                -  ordinary_chord_control
 
-        control_2 = (
-            end
-            - (1.0 - loop_progress) * ordinary_chord_control
-            + loop_progress * loop_chord_control
-            + normal * bulge
-        )
+            )
+        else:
+            control_1 = (
+                start
+                + (1.0 - loop_progress) * ordinary_chord_control
+                - loop_progress * loop_chord_control
+                + normal * bulge
+            )
+
+            control_2 = (
+                end
+                - (1.0 - loop_progress) * ordinary_chord_control
+                + loop_progress * loop_chord_control
+                + normal * bulge
+            )
 
         # --------------------------------------------------
         # 6. Construct the curve

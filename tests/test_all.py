@@ -216,7 +216,7 @@ def test_get_cayley():
     C4 = create_Cn(4,"b")
     G=semidirect_product(C5,C4,{"b":{"a": ["a","a","a"]}})
     assert Graph.isomorphic_cayley_graphs(P,G)
-    G, complete = get_Cayley(["a","b"],[["a^-1","b","a","b^-1","b^-1"],["b^-1","a","b","a^-1","a^-1"]])
+    G, complete = get_Cayley(["a","b"],[["a^-1","b","a","b^-1","b^-1"],["b^-1","a","b","a^-1","a^-1"]],timeout=20)
     trivial_group = Graph(["a","b"],np.array([[["a","b"]]]))
-    assert trivial_group == G
+    assert trivial_group == G and complete == True
         

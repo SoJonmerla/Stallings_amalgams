@@ -25,6 +25,7 @@ class GrowDemo(LiveScene):
 
         # Add an a-edge from the basepoint.
         yield lambda e: e.add_edge(0, -1, "a")
+        yield lambda e: e.add_edge(1, 0, "a")
 
         # Add a b-edge from the basepoint.
         yield lambda e: e.add_edge(0, -1, "b")
@@ -66,6 +67,7 @@ class CayleyDemo(MovingCameraScene):
                 edge_length=1.5,
                 label_policy="none",
                 run_time=0.5,
+
             )
 
             engine.install()

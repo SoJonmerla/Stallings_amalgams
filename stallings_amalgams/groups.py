@@ -6,6 +6,8 @@ from stallings_amalgams.reidemeister_schreier import simplify_presentation
 from stallings_amalgams.words import inverse_label
 import numpy as np
 from collections.abc import Callable
+from collections import deque
+
 
 
 
@@ -170,6 +172,109 @@ def semidirect_product(G1: Graph, G2:Graph, action: dict[str, dict[str, list[str
     G.fold()                
     return(G)
                     
+# def get_Cayley(
+#     generators: list[str],
+#     relators: list[list[str]],
+#     timeout : float = 1800.0,
+#     observer_factory: Callable[[Graph], None] | None = None,
+
+# ) -> tuple[Graph,bool]:
+#     """
+#     Attempt to build the Cayley graph of the group presented by
+#     ``<generators | relators>``. We 
+#     are just adding conjugates of generators, so obtaining the normal closure N of 
+#     set of relators R, so at some point, the finite set of generators of N must be 
+#     obtained.
+
+#     The presentation is first reduced by :func:`simplify_presentation`,
+#     so redundant generators and relators are removed before the
+#     enumeration begins.
+
+#     Parameters
+#     ----------
+#     generators : list[str]
+#         Group generators. Each generator is used as the label
+#         of a directed edge in the Cayley graph; the inverse edge
+#         is added automatically.
+#     relators : list[list[str]]
+#         Defining relators, each given as a list of edge
+#         labels.
+#     timeout : float, default=1800.0
+#         Time budget in seconds. If the enumeration has not terminated
+#         within this many seconds of wall-clock time, the function
+#         returns the partial graph built so far together with ``False``.
+
+#     Returns
+#     -------
+#     G : Graph
+#         The Cayley graph of the group, or, if ``timeout`` was exceeded,
+#         the largest partial graph constructed before the deadline.
+#     complete : bool
+#         ``True`` if the construction ran to completion, meaning ``G``
+#         is the full Cayley graph. 
+#         ``False`` if the deadline was reached first, meaning ``G`` is
+#          a partial graph and the group is likely
+#         infinite.
+
+#     Notes
+#     -----
+#     A ``False`` return value does not *prove* the group is infinite —
+#     it only means the enumeration did not finish in the allotted time.
+    
+#     Examples
+#     --------
+#     >>> G, ok = get_Cayley(["a", "b"], [["a", "a"], ["b", "b", "b"],["a","b","a","b^-1"]])
+#     >>> ok
+#     True
+#     >>> G.n_verts
+#     6
+
+#     >>> G, ok = get_Cayley(["a"], [], timeout=1000000000000000)      # Z is infinite, trust me.
+#     >>> ok
+#     False
+#     """
+#     deadline = time.monotonic() + timeout
+    
+#     pres = Presentation(generators,relators)
+#     pres = simplify_presentation(pres)
+#     generators,relators = pres.generators, pres.relators
+#     Gtemp = Graph(generators)
+#     for r in relators:
+#         Gtemp.add_edge(0,-1,r[0])
+#         for i,letter in enumerate(r[1:-1]):
+#             Gtemp.add_edge(Gtemp.n_verts-1,-1,letter)
+#         Gtemp.add_edge(Gtemp.n_verts-1,0,r[-1])
+
+#     G = Graph(generators)
+#     if observer_factory is not None:
+#         observer_factory(G)
+#     while True:
+#         complete = True
+#         for v in range(G.n_verts):
+#             for label in G.labels:
+#                 if not G.mat[label][v].any():
+#                     complete = False
+#                     G.add_edge(v,-1,label)
+#                     G.Wedge(Gtemp,G.n_verts-1,0)
+#                     G.fold()
+#                     break
+
+#             if not complete:
+#                 break
+
+
+
+#         if complete:
+#             return G, True
+        
+#         if time.monotonic() > deadline:
+#             return G, False
+        
+
+
+
+            
+
 def get_Cayley(
     generators: list[str],
     relators: list[list[str]],
@@ -237,35 +342,42 @@ def get_Cayley(
     pres = simplify_presentation(pres)
     generators,relators = pres.generators, pres.relators
     Gtemp = Graph(generators)
+    words_to_concatenate = [[]] # list of words to concatenate from a vertex
     for r in relators:
+        words_from_r = []
+        if len(r) == 1: # This should run because we are simplifyng the presentation first, but just in case, we handle the case of a relator of length 1.
+            Gtemp.add_edge(0, 0, r[0])
+            words_to_concatenate.append([r[0]])
+            continue
         Gtemp.add_edge(0,-1,r[0])
+        words_from_r.append([r[0]])
         for i,letter in enumerate(r[1:-1]):
             Gtemp.add_edge(Gtemp.n_verts-1,-1,letter)
+            words_from_r.append(words_from_r[-1]+[letter])
         Gtemp.add_edge(Gtemp.n_verts-1,0,r[-1])
+        words_to_concatenate.extend(words_from_r)
 
+    
     G = Graph(generators)
     if observer_factory is not None:
         observer_factory(G)
-    while True:
-        complete = True
-        for v in range(G.n_verts):
-            for label in G.labels:
-                if not G.mat[label][v].any():
-                    complete = False
-                    G.add_edge(v,-1,label)
-                    G.Wedge(Gtemp,G.n_verts-1,0)
-                    G.fold()
-
-        if complete:
-            return G, True
-        
+    # Initialize the queue with the empty word
+    queue = deque([[]])
+    while queue:
         if time.monotonic() > deadline:
             return G, False
+        v = G.read_word(G.basepoint,queue[0])
+        saturated = True
+        for label in G.labels:
+            if not G.mat[label][v].any():
+                G.add_edge(v,-1,label)
+                G.Wedge(Gtemp,G.n_verts-1,0)
+                queue.extend([queue[0] + [label] + word for word in words_to_concatenate])
+                G.fold()
+                saturated = False
+                break
+        if saturated:
+            queue.popleft()
+            
         
-        G.fold()
-
-
-
-
-            
-            
+    return G, True
