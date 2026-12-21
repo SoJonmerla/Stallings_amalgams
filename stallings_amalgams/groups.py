@@ -252,7 +252,7 @@ def semidirect_product(G1: Graph, G2:Graph, action: dict[str, dict[str, list[str
 #         complete = True
 #         for v in range(G.n_verts):
 #             for label in G.labels:
-#                 if not G.mat[label][v].any():
+#                 if not G.targets(v, label):
 #                     complete = False
 #                     G.add_edge(v,-1,label)
 #                     G.Wedge(Gtemp,G.n_verts-1,0)
@@ -291,7 +291,9 @@ def get_Cayley(
 
     The presentation is first reduced by :func:`simplify_presentation`,
     so redundant generators and relators are removed before the
-    enumeration begins.
+    enumeration begins. Removed generators are put back at the end
+    (each as the word it equals), so the result is the Cayley graph with
+    respect to the generators that were passed in.
 
     Parameters
     ----------
@@ -337,47 +339,79 @@ def get_Cayley(
     False
     """
     deadline = time.monotonic() + timeout
-    
+    original_generators = list(generators)
+
     pres = Presentation(generators,relators)
     pres = simplify_presentation(pres)
     generators,relators = pres.generators, pres.relators
+
+    if not generators:
+        # Every generator was eliminated: the group is trivial.
+        G = Graph(original_generators)
+        if observer_factory is not None:
+            observer_factory(G)
+        _add_eliminated_generators(G, pres.eliminated)
+        return G, True
+
     Gtemp = Graph(generators)
-    words_to_concatenate = [[]] # list of words to concatenate from a vertex
     for r in relators:
-        words_from_r = []
         if len(r) == 1: # This should run because we are simplifyng the presentation first, but just in case, we handle the case of a relator of length 1.
             Gtemp.add_edge(0, 0, r[0])
-            words_to_concatenate.append([r[0]])
             continue
         Gtemp.add_edge(0,-1,r[0])
-        words_from_r.append([r[0]])
         for i,letter in enumerate(r[1:-1]):
             Gtemp.add_edge(Gtemp.n_verts-1,-1,letter)
-            words_from_r.append(words_from_r[-1]+[letter])
         Gtemp.add_edge(Gtemp.n_verts-1,0,r[-1])
-        words_to_concatenate.extend(words_from_r)
 
     
     G = Graph(generators)
     if observer_factory is not None:
         observer_factory(G)
     # Initialize the queue with the empty word
-    queue = deque([[]])
+    queue = deque([0])
+    not_in_queue = set()
     while queue:
         if time.monotonic() > deadline:
+            if _add_eliminated_generators(G, pres.eliminated):
+                G.fold()   # partial graph: the new edges may create folds
             return G, False
-        v = G.read_word(G.basepoint,queue[0])
-        saturated = True
-        for label in G.labels:
-            if not G.mat[label][v].any():
-                G.add_edge(v,-1,label)
-                G.Wedge(Gtemp,G.n_verts-1,0)
-                queue.extend([queue[0] + [label] + word for word in words_to_concatenate])
-                G.fold()
-                saturated = False
-                break
-        if saturated:
-            queue.popleft()
-            
+        v = queue.popleft()
+        not_in_queue.add(v)
+
+        n = G.n_verts
+        G.Wedge(Gtemp,v,0)
+        for i in range(Gtemp.n_verts-1):
+            queue.append(n + i)
+        mapping = G.fold(to_fold=[v])
+        if mapping is not None:
+            not_in_queue = {mapping[i] for i in not_in_queue}
+            queue = deque(dict.fromkeys(mapping[i] for i in queue if mapping[i] not in not_in_queue))
+            v = mapping[v]
         
+        for label in sorted(G.labels):   # fixed order: reproducible whatever the hash seed
+            if not G.targets(v, label):
+                G.add_edge(v,-1,label)
+                queue.append(G.n_verts-1)
+
+    _add_eliminated_generators(G, pres.eliminated)
     return G, True
+
+
+def _add_eliminated_generators(G: Graph, eliminated: dict[str, list[str]]) -> bool:
+    """
+    Put back the generators removed by simplify_presentation.
+
+    For each eliminated generator ``x`` equal to the word ``w`` in the
+    remaining generators, add the edge ``v --x--> v.w`` at every vertex ``v``
+    where ``w`` can be read. In a complete Cayley graph reading ``w`` is a
+    bijection, so no folds are created. Returns True if any edge was added.
+    """
+    added = False
+    for x, word in eliminated.items():
+        for v in range(G.n_verts):
+            u = G.read_word(v, word)
+            if u is not None:
+                G.add_edge(v, u, x)
+                added = True
+    return added
+

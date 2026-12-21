@@ -12,6 +12,11 @@ class Presentation:
     generator_words: dict[str, list[str]] = field(
         default_factory=dict
     )
+    # Generators removed by simplify_presentation, each mapped to the word in
+    # the remaining ``generators`` that it equals in the group.
+    eliminated: dict[str, list[str]] = field(
+        default_factory=dict
+    )
 
     def __str__(self) -> str:
         generators = ", ".join(self.generators)

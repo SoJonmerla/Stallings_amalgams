@@ -1,8 +1,10 @@
 from __future__ import annotations
 from stallings_amalgams.words import inverse_label, inverse_word, tree_word
 from collections import deque
+from collections.abc import Iterable, Iterator
+from types import MappingProxyType
+from typing import Mapping, Protocol
 import networkx as nx
-from typing import Protocol
 import numpy as np
 import copy
 
@@ -23,7 +25,7 @@ class GraphObserver(Protocol):
         label: str,
     ) -> None:
         """
-        Called before an edge is added to the graph. Tells us the initial and terminal vertices (and if one of them is new), 
+        Called before an edge is added to the graph. Tells us the initial and terminal vertices (and if one of them is new),
         and the label of the edge.
         """
         ...
@@ -36,7 +38,7 @@ class GraphObserver(Protocol):
         new_vertices: tuple[int, ...],
     ) -> None:
         """
-        Called after an edge is added to the graph. 
+        Called after an edge is added to the graph.
         Tells the observer the vertices' index are, in case they changed.
         """
         ...
@@ -89,19 +91,40 @@ class GraphObserver(Protocol):
 
 
 class Graph:
+    """
+    A finite directed labelled graph with explicitly stored inverse edges.
+
+    Internal representation
+    -----------------------
+    The graph is stored sparsely as a list of adjacency dictionaries::
+
+        self._adj[v][label] = set of terminal vertices of the edges
+                              labelled ``label`` that start at ``v``
+
+    Vertices are the integers ``0, ..., n_verts - 1``. For every edge
+    ``u --x--> v`` the inverse edge ``v --x^-1--> u`` is stored as well,
+    so ``self._adj[v]`` describes every edge incident to ``v``. Empty sets
+    are never stored.
+
+    The dense adjacency matrices of earlier versions are still available,
+    read-only, through the :attr:`mat` property. They are built on demand
+    from ``self._adj`` and cached until the graph next changes.
+    """
+
     def __init__(
         self,
         labels: list[str] | set[str],
         G: np.ndarray | None = None,
         basepoint: int = 0,
-        observer: GraphObserver | None = None
+        observer: GraphObserver | None = None,
+        *,
+        n_verts: int | None = None,
     ) -> None:
         """
         Initialize a finite directed labelled graph.
 
-        The graph is represented by a dictionary of adjacency matrices,
-        with one matrix for each edge label. For every supplied positive
-        label, the corresponding inverse label is added automatically.
+        For every supplied positive label, the corresponding inverse
+        label is added automatically.
 
         Parameters
         ----------
@@ -116,14 +139,18 @@ class Graph:
         should contain the labels of the directed edges from vertex
         `i` to vertex `j`.
 
-        If omitted, the graph is initialized with one vertex and no
-        edges.
+        If omitted, the graph is initialized with ``n_verts`` vertices
+        (one by default) and no edges.
 
         basepoint : int, default=0
         Index of the distinguished basepoint vertex.
 
         observer : GraphObserver, optional
         An optional observer that is notified of changes to the graph.
+
+        n_verts : int, optional (keyword only)
+        Number of vertices of an edgeless graph. Ignored when ``G`` is
+        given.
 
         Raises
         ------
@@ -141,33 +168,214 @@ class Graph:
         """
         if not labels:
             raise ValueError("At least one edge label must be supplied.")
-            
+
         if not all(isinstance(label, str) for label in labels):
             raise TypeError("Every edge label must be a string.")
-            
-        self.n_verts = 1 if G is None else len(G)  # Number of vertices
-        
-        if self.n_verts == 0:
+
+        if G is not None:
+            n = len(G)
+        elif n_verts is not None:
+            n = int(n_verts)
+        else:
+            n = 1
+
+        if n <= 0:
             raise ValueError("The graph must have at least one vertex.")
-        
-        if not 0 <= basepoint < self.n_verts:
+
+        if not 0 <= basepoint < n:
             raise ValueError(
-                f"basepoint must be between 0 and {self.n_verts - 1}"
+                f"basepoint must be between 0 and {n - 1}"
             )
-            
-        self.labels=set(labels)
-        
+
+        self.labels = set(labels)
+
         self.labels |= {f"{label}^-1" for label in self.labels if label[-3:]!="^-1"}
-        
-        self.mat = self.initialize(self.n_verts, self.labels)  # Incidence matrices for each label
-        
+
+        # Labels in insertion order (the iteration order of the old `mat`
+        # dictionary); used wherever the order of labels is observable,
+        # e.g. the order in which folds are animated.
+        self._label_order: dict[str, None] = dict.fromkeys(self.labels)
+
+        self._adj: list[dict[str, set[int]]] = [{} for _ in range(n)]
+
+        self._version = 0          # bumped on every structural change
+        self._mat_cache = None     # (version, matrices) for the `mat` property
+
         self.basepoint = basepoint
 
         self.observer = observer
 
         if G is not None:  # Matrices already given
             self.predefined(G)
-            
+
+    # ------------------------------------------------------------------
+    # Basic bookkeeping
+    # ------------------------------------------------------------------
+
+    @property
+    def n_verts(self) -> int:
+        """Number of vertices of the graph."""
+        return len(self._adj)
+
+    def _sync_label_order(self) -> None:
+        """Append labels of ``self.labels`` not yet in ``_label_order``."""
+        for label in self.labels:
+            if label not in self._label_order:
+                self._label_order[label] = None
+
+    def _touch(self) -> None:
+        """Record that the graph structure changed (invalidates `mat`)."""
+        self._version += 1
+
+    def __deepcopy__(self, memo):
+        # The cached read-only `mat` view cannot be deep-copied; drop it.
+        cls = self.__class__
+        new = cls.__new__(cls)
+        memo[id(self)] = new
+        for key, value in self.__dict__.items():
+            if key == "_mat_cache":
+                new._mat_cache = None
+            else:
+                setattr(new, key, copy.deepcopy(value, memo))
+        return new
+
+    def _set_adj(self, adj: list[dict[str, set[int]]]) -> None:
+        self._adj = adj
+        self._touch()
+
+    @property
+    def mat(self) -> Mapping[str, np.ndarray]:
+        """
+        Read-only dense view of the graph: one ``n_verts x n_verts``
+        0/1 matrix per label. Entry ``[i, j]`` of ``mat[label]`` is 1
+        exactly when there is an edge ``i --label--> j``.
+
+        Kept for backwards compatibility and for code (such as the Manim
+        observer) that works with matrices. It is rebuilt only after the
+        graph changes, but building it costs O(labels * n_verts^2), so
+        algorithms should use :meth:`targets` / :meth:`edges` instead.
+        The returned mapping and arrays cannot be modified.
+        """
+        if self._mat_cache is not None and self._mat_cache[0] == self._version:
+            return self._mat_cache[1]
+
+        n = self.n_verts
+        self._sync_label_order()
+        mats = {label: np.zeros((n, n), dtype=int) for label in self._label_order}
+        for u, nbrs in enumerate(self._adj):
+            for label, targets in nbrs.items():
+                row = mats[label][u]
+                for v in targets:
+                    row[v] = 1
+        for m in mats.values():
+            m.setflags(write=False)
+
+        view = MappingProxyType(mats)
+        self._mat_cache = (self._version, view)
+        return view
+
+    def targets(self, vertex: int, label: str) -> frozenset[int]:
+        """
+        Return the terminal vertices of the edges labelled ``label``
+        that start at ``vertex``.
+        """
+        return frozenset(self._adj[vertex].get(label, ()))
+
+    def edges(self, positive_only: bool = False) -> Iterator[tuple[int, int, str]]:
+        """
+        Iterate over the edges ``(u, v, label)`` of the graph.
+
+        With ``positive_only=True`` the inverse-labelled edges are
+        skipped, so each geometric edge is reported once.
+        """
+        for u, nbrs in enumerate(self._adj):
+            for label, ts in nbrs.items():
+                if positive_only and label.endswith("^-1"):
+                    continue
+                for v in sorted(ts):
+                    yield (u, v, label)
+
+    def degree(self, vertex: int) -> int:
+        """Number of stored edges starting at ``vertex`` (inverses included)."""
+        return sum(len(ts) for ts in self._adj[vertex].values())
+
+    def is_complete(self) -> bool:
+        """True when every label can be read from every vertex."""
+        return all(
+            nbrs.get(label)
+            for nbrs in self._adj
+            for label in self.labels
+        )
+
+    def make_trivial(self) -> None:
+        """Replace the graph by a single vertex with no edges (labels kept)."""
+        self.basepoint = 0
+        self._set_adj([{}])
+
+    def _relabel(self, mapping: list[int | None], new_n: int) -> None:
+        """
+        Rebuild the graph through a vertex map, in O(V + E).
+
+        ``mapping[v]`` is the new index of old vertex ``v`` or ``None`` if
+        the vertex is deleted (together with all its edges). Several old
+        vertices may share a new index, which glues them; parallel edges
+        created this way are merged, as with the old ``|=`` on matrices.
+        The basepoint must not be deleted.
+        """
+        new_adj: list[dict[str, set[int]]] = [{} for _ in range(new_n)]
+        for v, nbrs in enumerate(self._adj):
+            nv = mapping[v]
+            if nv is None or nbrs is None:
+                continue
+            row = new_adj[nv]
+            for label, ts in nbrs.items():
+                mapped = {mapping[t] for t in ts}
+                mapped.discard(None)
+                if not mapped:
+                    continue
+                existing = row.get(label)
+                if existing is None:
+                    row[label] = mapped
+                else:
+                    existing |= mapped
+
+        new_basepoint = mapping[self.basepoint]
+        if new_basepoint is None:
+            raise ValueError("The basepoint vertex cannot be removed.")
+        self.basepoint = new_basepoint
+        self._set_adj(new_adj)
+
+    def _remove_edge(self, u: int, v: int, label: str) -> None:
+        """Remove the edge ``u --label--> v`` and its inverse, if present."""
+        for a, b, lab in ((u, v, label), (v, u, inverse_label(label))):
+            ts = self._adj[a].get(lab)
+            if ts is not None:
+                ts.discard(b)
+                if not ts:
+                    del self._adj[a][lab]
+        self._touch()
+
+    def _remove_vertices(self, vertices: Iterable[int]) -> None:
+        """
+        Remove several vertices and their incident edges at once,
+        reindexing the survivors in order. Equivalent to calling
+        :meth:`remove_vertex` on them in decreasing order.
+        """
+        removed = set(vertices)
+        if not removed:
+            return
+        if self.basepoint in removed:
+            raise ValueError("The basepoint vertex cannot be removed.")
+        mapping: list[int | None] = []
+        k = 0
+        for v in range(self.n_verts):
+            if v in removed:
+                mapping.append(None)
+            else:
+                mapping.append(k)
+                k += 1
+        self._relabel(mapping, k)
+
     def _notify(self, method: str, *args, **kwargs) -> None:
         """
         Call an observer hook if an observer is installed and implements it.
@@ -180,63 +388,45 @@ class Graph:
         if callback is not None:
             callback( *args, **kwargs)
 
-    def initialize(self, n_verts, labels):
-        """
-        Initialize the dictionary representing edge relations between vertices.
-        
-        Parameters
-        ----------
-        labels : set[str]
-            Labels used for the edges.
-        n_verts : int
-            Number of vertices in the graph.
-        
-        Returns
-        -------
-        dict
-            A dictionary whose keys are edge labels and whose associated values
-            are NumPy matrices. A nonzero entry in row i and column j indicates
-            that there is a directed edge from vertex i to vertex j. The label
-            of that edge is the corresponding dictionary key.
-        """
-        d = {label: np.zeros([n_verts, n_verts], dtype=int) for label in labels}
-        return d
-
     def predefined(self, g):
         """
         Register a predefined graph.
-        
+
         Parameters
         ----------
         g : list
             An incidence matrix in which each entry is a list containing the
             labels of the directed edges from vertex i to vertex j.
         """
-        index = np.argwhere(np.array(np.array(g, dtype=object), dtype=bool))
-        for i, j,_ in index:
-            for label in g[i][j]:
-                self.add_edge(i, j, label)
-        
-        
+        if isinstance(g, np.ndarray) and g.size == 0:   # no edges at all
+            return
+        for i, row in enumerate(g):
+            for j, cell in enumerate(row):
+                for label in cell:
+                    self.add_edge(i, j, str(label))
+
+
     def __eq__(self, other):
         if not isinstance(other, Graph):
             return NotImplemented
-    
+
         if self.labels != other.labels:
             return False
-    
+
         if self.n_verts != other.n_verts:
             return False
-    
+
         if self.basepoint != other.basepoint:
             return False
-    
-        for label in self.labels:
-            if not np.array_equal(self.mat[label], other.mat[label]):
+
+        for a, b in zip(self._adj, other._adj):
+            if {k: s for k, s in a.items() if s} != {k: s for k, s in b.items() if s}:
                 return False
-    
+
         return True
-                
+
+    __hash__ = None  # mutable, defines __eq__
+
     def get_cosets(self) -> dict[int, list[str]]:
         """
         Returns elements of the graph self via dict of elements with value a word on self.labels to get there.
@@ -245,10 +435,10 @@ class Graph:
 
         """
 
-    
+
         elements = {}
         seen = set()
-    
+
         start = (self.basepoint,[]) # vertex and how to get there from basepoint
         stack = [start]
         seen.add(start[0])
@@ -266,31 +456,31 @@ class Graph:
                     stack.append((w,v[1]+[label]))
 
         return elements
-    
+
     def add_edge(self,  vert_ini: int,  vert_end: int, label: str) -> None:
         """
         Add a directed edge, together with its inverse, between the specified
         initial and terminal vertices.
-        
+
         Parameters
         ----------
         vert_ini : int
             Index of the initial vertex. If ``vert_ini == -1``, a new initial
             vertex is created.
-        
+
         vert_end : int
             Index of the terminal vertex. If ``vert_end == -1``, a new terminal
             vertex is created.
-        
+
         label : str
             Label assigned to the directed edge. If label not in self.labels,
             adds it to the set of labels.
-        
+
         Notes
         -----
         If an edge labelled ``x`` is added from ``vert_ini`` to ``vert_end``,
         an inverse edge labelled ``x^-1`` is also added from ``vert_end`` to
-        ``vert_ini``.
+        ``vert_ini``. Runs in O(1).
         """
         self._notify(
             "before_add_edge",
@@ -299,31 +489,26 @@ class Graph:
             label,
         )
         new_vertices = []
+        vert_ini = int(vert_ini)
+        vert_end = int(vert_end)
 
-        inverse=label[:-3] if label[-3:]=="^-1" else label + "^-1"
-        n_new=0
-        if vert_ini ==-1:
-            n_new+=1
-            self.n_verts+=1
-            vert_ini=self.n_verts-1
+        inverse = inverse_label(label)
+        if vert_ini == -1:
+            self._adj.append({})
+            vert_ini = self.n_verts - 1
             new_vertices.append(vert_ini)
-        if vert_end==-1:
-            n_new+=1
-            self.n_verts+=1
-            vert_end=self.n_verts-1        
+        if vert_end == -1:
+            self._adj.append({})
+            vert_end = self.n_verts - 1
             new_vertices.append(vert_end)
-        if n_new>0:
-            for letter in self.mat:
-                a=self.mat[letter]
-                self.mat[letter]=np.full((self.n_verts,self.n_verts),0, dtype=int)
-                self.mat[letter][:self.n_verts-n_new,:self.n_verts-n_new]=a
         if label not in self.labels:
-            self.mat[label] = np.full((self.n_verts,self.n_verts),0, dtype=int)
-            self.mat[inverse] = np.full((self.n_verts,self.n_verts),0, dtype=int)
-            self.labels |= {label,inverse}
-        
-        self.mat[label][vert_ini,  vert_end]|= 1
-        self.mat[inverse][vert_end,vert_ini]|=1
+            self.labels |= {label, inverse}
+            self._label_order[label] = None
+            self._label_order[inverse] = None
+
+        self._adj[vert_ini].setdefault(label, set()).add(vert_end)
+        self._adj[vert_end].setdefault(inverse, set()).add(vert_ini)
+        self._touch()
 
         self._notify(
             "after_add_edge",
@@ -336,24 +521,22 @@ class Graph:
     def remove_vertex(self, vertex: int) -> None:
         """
         Remove a vertex and all edges incident to it.
-    
-        The row and column corresponding to the vertex are removed from
-        every label-specific adjacency matrix. Vertices with larger indices
-        are subsequently reindexed.
-    
+
+        Vertices with larger indices are subsequently reindexed.
+
         Parameters
         ----------
         vertex : int
             Index of the vertex to remove.
-    
+
         Raises
         ------
         IndexError
             If ``vertex`` is not a valid vertex index.
-    
+
         ValueError
             If ``vertex`` is the graph's basepoint.
-    
+
         Notes
         -----
         Removing a vertex decreases by one the indices of all vertices that
@@ -364,74 +547,57 @@ class Graph:
             raise IndexError(
                 f"vertex must be between 0 and {self.n_verts - 1}"
             )
-    
+
         if vertex == self.basepoint:
             raise ValueError("The basepoint vertex cannot be removed.")
-    
-        for label in self.mat:
-            self.mat[label] = np.delete(
-                self.mat[label],
-                vertex,
-                axis=0,
-            )
-            self.mat[label] = np.delete(
-                self.mat[label],
-                vertex,
-                axis=1,
-            )
-    
-        self.n_verts -= 1
-    
-        if self.basepoint > vertex:
-            self.basepoint -= 1
-    
+
+        self._remove_vertices([vertex])
+
     def remove_redundant_component(self, C, group, G1, G2):
         """
         Remove a redundant monochromatic component as in
         Definition 6.13 / the construction preceding Lemma 6.17.
         """
-    
+
         C = set(C)
-    
+
         # Special case: the whole graph is the component.
         if C == set(range(self.n_verts)):
-    
-            self.n_verts = 1
-            self.basepoint = 0
-    
-            for label in self.mat:
-                self.mat[label] = np.zeros((1, 1), dtype=int)
-    
+            self.make_trivial()
             return
-    
+
         # Bichromatic vertices survive.
         VB = self.bichromatic_vertices(G1, G2, C)
-    
+
         # These are the vertices that must actually be removed.
         VM = C - VB
-    
+
         # Remove all edges belonging to C.
-        for label in group.labels:
-            matrix = self.mat[label]
-    
-            for u in C:
-                for v in C:
-                    matrix[u, v] = 0
-    
+        group_labels = set(group.labels)
+        for u in C:
+            nbrs = self._adj[u]
+            for label in list(nbrs):
+                if label not in group_labels:
+                    continue
+                kept = {v for v in nbrs[label] if v not in C}
+                if kept:
+                    nbrs[label] = kept
+                else:
+                    del nbrs[label]
+        self._touch()
+
         # Remove monochromatic vertices.
-        for v in sorted(VM, reverse=True):
-            self.remove_vertex(v)
+        self._remove_vertices(VM)
 
     def plot_matrix(self):
         """
         Print incidence matrices in readable way
         """
         result = [[[] for _ in range(self.n_verts)] for _ in range(self.n_verts)]
-        for label in self.mat:
-            matrix = self.mat[label]
-            if np.any(matrix):
-                indexs = np.argwhere(matrix)
-                for i, j in indexs:
+        self._sync_label_order()
+        for label in self._label_order:
+            for i, nbrs in enumerate(self._adj):
+                for j in sorted(nbrs.get(label, ())):
                     result[i][j].append(label)
         if result==[[[]]]:
             print("The graph only has one vertex: \n")
@@ -440,7 +606,7 @@ class Graph:
         for row in result:
             row_str = ' '.join(str(cell).center(max_width) for cell in row)
             output += f"{row_str}\n\n"
-        
+
         print(output)
 
 
@@ -451,9 +617,10 @@ class Graph:
         """
         Return the old-to-new vertex map for identifying vertices.
 
-        The smallest vertex survives.
+        The smallest vertex survives; the other vertices are deleted and
+        higher indices shift down. Runs in O(V).
         """
-        vertices = tuple(sorted(set(vertices)))
+        vertices = set(vertices)
 
         if not vertices:
             return {
@@ -461,22 +628,19 @@ class Graph:
                 for v in range(self.n_verts)
             }
 
-        survivor = vertices[0]
-        removed = set(vertices[1:])
+        survivor = min(vertices)
 
         vertex_map = {}
+        shift = 0
 
         for v in range(self.n_verts):
 
             if v in vertices:
                 vertex_map[v] = survivor
+                if v != survivor:
+                    shift += 1
 
             else:
-                shift = sum(
-                    removed_vertex < v
-                    for removed_vertex in removed
-                )
-
                 vertex_map[v] = v - shift
 
         return vertex_map
@@ -486,36 +650,36 @@ class Graph:
         *,
         fold_edges: tuple[tuple[int, int, str], ...] = (),
         reason : str = "manual"
-    ) -> None:
+    ) -> None | dict[int, int]:
         """
         Glue the specified vertices into a single vertex.
-    
+
         The vertex with the smallest index survives. All other vertices in
         ``vertices`` are deleted, and their incident edges are transferred
-        to the surviving vertex.
-    
+        to the surviving vertex. Runs in O(V + E).
+
         Parameters
         ----------
         vertices : list[int]
             Indices of the vertices to glue.
-    
+
         Raises
         ------
-    
+
         IndexError
             If any supplied vertex index is invalid.
-    
+
         Notes
         -----
         If the basepoint belongs to ``vertices``, the surviving vertex
         becomes the new basepoint. Otherwise, the basepoint index is adjusted
         to account for deleted vertices with smaller indices.
         """
-        vertices = sorted(set(vertices))
-    
+        vertices = sorted({int(v) for v in vertices})
+
         if len(vertices) <= 1:
             return
-    
+
         if any(vertex < 0 or vertex >= self.n_verts for vertex in vertices):
             raise IndexError(
                 f"Vertex indices must be between 0 and {self.n_verts - 1}."
@@ -528,180 +692,300 @@ class Graph:
             fold_edges,
             reason,
         )
-    
-        survivor = vertices[0]
-        removed_vertices = vertices[1:]
-    
-        # Work out the new basepoint before deleting and reindexing vertices.
-        if self.basepoint in vertices:
-            new_basepoint = survivor
-        else:
-            deleted_before_basepoint = sum(
-                vertex < self.basepoint
-                for vertex in removed_vertices
-            )
-            new_basepoint = self.basepoint - deleted_before_basepoint
-    
-        # Delete vertices in descending order to preserve the remaining
-        # vertex indices during deletion.
-        for label in self.mat:
-            for vertex in reversed(removed_vertices):
-                self.mat[label][survivor] |= self.mat[label][vertex]
-                self.mat[label][:, survivor] |= self.mat[label][:, vertex]
-    
-                self.mat[label] = np.delete(
-                    self.mat[label],
-                    vertex,
-                    axis=0,
-                )
-                self.mat[label] = np.delete(
-                    self.mat[label],
-                    vertex,
-                    axis=1,
-                )
-    
-        self.n_verts -= len(removed_vertices)
-        self.basepoint = new_basepoint
+
+        new_n = self.n_verts - (len(vertices) - 1)
+        self._relabel([vertex_map[v] for v in range(self.n_verts)], new_n)
+
         # Notification
         self._notify(
             "after_glue",
             vertex_map,
         )
-        
+        return vertex_map
+
     def glue_pairs(self,pairs: list[list[int,int]]) -> None:
         """
-        Glue all pairs ov vertices in pairs. Ensures reindicing. Pairs must be lists of list
-        """
-        while pairs:
-            pair = pairs.pop()
-            self.glue(pair)
-            survivor = min(pair[0],pair[1])
-            removed = max(pair[0],pair[1])
-            for i in range(len(pairs)):
-                if pairs[i][0] == removed:
-                    pairs[i][0]=survivor
-                    
-                if pairs[i][0] > removed:
-                    pairs[i][0] -=1
-                if pairs[i][1] == removed:
-                    pairs[i][1] = survivor
-                    
-                if pairs[i][1] > removed:
-                    pairs[i][1] -=1
-     
-    
-    def fold(self) -> None:
-        """
-        Folds the graph of self until no further folding are possible.
-        
-        """
-        while True:
-            fold_found=False
-            for label in self.mat:
-                if not label.endswith("^-1"):
-                    for vertex in range(self.n_verts):
-                        R=np.nonzero(self.mat[label][vertex])[0]
-                        if len(R)>1:
-                            fold_edges = tuple(
-                                (vertex, int(x), label)
-                                for x in R
-                            )
+        Glue all pairs of vertices in pairs (indices refer to the graph
+        before any gluing). The pairs are consumed from the list.
 
-                            self.glue(
-                                [int(x) for x in R],
-                                fold_edges=fold_edges,
-                                reason="folding",
-                            )
-                            fold_found=True
-                            break
-                            
-                            
-                        R=np.nonzero(self.mat[label][:,vertex])[0]
-                        if len(R)>1:
-                            fold_edges = tuple(
-                                (int(x), vertex, label)
-                                for x in R
-                            )
-                            self.glue(
-                                [int(x) for x in R],
-                                fold_edges=fold_edges,
-                                reason="folding",   
-                            )
-                            fold_found=True
-                            break
-                            
-            if not fold_found:
-                return
-                    
+        Without an observer, all pairs are merged with a union-find
+        structure and the graph is rebuilt once, in O(V + E + k).
+        With an observer, the pairs are glued one at a time (as before),
+        so that every identification can be animated.
+        """
+        if self.observer is not None:
+            while pairs:
+                a, b = pairs.pop()
+                a, b = int(a), int(b)
+                if a == b:
+                    continue   # already identified: nothing to glue or reindex
+                vertex_map = self._glue_vertex_map((a, b))
+                self.glue([a, b])
+                for p in pairs:
+                    p[0] = vertex_map[int(p[0])]
+                    p[1] = vertex_map[int(p[1])]
+            return
+
+        parent = list(range(self.n_verts))
+
+        def find(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        while pairs:
+            a, b = pairs.pop()
+            ra, rb = find(int(a)), find(int(b))
+            if ra != rb:
+                parent[max(ra, rb)] = min(ra, rb)
+
+        self._compact(find)
+
+    def _compact(self, find) -> None | list[int]:
+        """
+        Glue every vertex to its union-find root ``find(v)`` and renumber.
+
+        Each class is represented by its smallest vertex and the classes
+        keep the order of their smallest vertices, so the result equals
+        what repeated :meth:`glue` calls (smallest survives) would give.
+        """
+        new_index: dict[int, int] = {} # indices of the roots
+        mapping: list[int] = []
+        for v in range(self.n_verts):
+            r = find(v)
+            if r not in new_index:
+                new_index[r] = len(new_index) # Here the roots are numbered
+            mapping.append(new_index[r])
+        if len(new_index) == self.n_verts:
+            return None
+        self._relabel(mapping, len(new_index))
+        return mapping
+
+
+    def fold(self, 
+        to_fold: list|None = None, # Only use if unfolded vertices is known
+    ) -> None | list[int]:
+        """
+        Fold the graph until no further foldings are possible.
+
+        Implements the almost linear folding algorithm of Touikan
+        ("A fast algorithm for Stallings' folding process",
+        arXiv:0805.2348):
+
+        * the vertices form a disjoint-set (union-find) forest, with union
+          by size and path halving;
+        * edge endpoints are *not* rewritten when vertices merge; they are
+          resolved lazily with ``find`` when read;
+        * a worklist holds the vertices that may still be unfolded. After
+          a merge only the surviving vertex is re-examined, never the
+          whole graph;
+        * the edge sets of the merged vertices are combined smaller into
+          larger.
+
+        The graph is renumbered once at the end. Each final vertex is the
+        class of its smallest original vertex, and the classes keep the
+        order of their smallest vertices, so the result is exactly the
+        graph the previous (matrix based) implementation produced.
+
+        Total cost is O((V + E) log V) set operations in the worst case,
+        and close to linear in practice, instead of the previous
+        O(labels * V^3).
+
+        If an observer is attached the folds are instead performed one at
+        a time through :meth:`glue`, in the same order as the previous
+        implementation, so that every fold can be animated.
+
+        to_fold: list|None = None
+        list of known (posibly) unfolded vertices. If inputed wrong, final graph might be unfolded. This 
+        function does not check final graph is folded.
+
+        Output: list[int] | None
+        mapping[old] = new index of every vertex, or None if the graph is unchanged
+        """
+        if self.observer is not None:
+            return self._fold_observed()
+            
         
+        n = self.n_verts
+        adj: list[dict[str, set[int]] | None] = self._adj
+        parent = list(range(n))
+        size = [sum(len(ts) for ts in nbrs.values()) + 1 for nbrs in adj]
+
+        def find(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def union(a: int, b: int) -> int:
+            """Merge the classes of roots a and b; return the new root."""
+            if size[a] < size[b]: # adding edges from slammer to bigger so less work is done.
+                a, b = b, a
+            parent[b] = a
+            size[a] += size[b]
+            big, small = adj[a], adj[b]
+            for label, ts in small.items():
+                existing = big.get(label)
+                if existing is None:
+                    big[label] = ts
+                else:
+                    existing |= ts
+            adj[b] = None
+            return a
+        
+        if to_fold is None:
+            to_fold = list(range(n))
+        else:
+            to_fold = list(to_fold) # Make a copy so we don't modify the input list.
+        merged = False
+
+        while to_fold:
+            v = find(to_fold.pop())
+            for label, ts in adj[v].items():
+                if len(ts) <= 1:
+                    continue
+                roots = {find(t) for t in ts}
+                if len(roots) == 1:
+                    adj[v][label] = roots      # lazy endpoint update
+                    continue
+                # Fold: all the targets of `label` at v become one vertex.
+                merged = True
+                v_merged = v in roots
+                r = roots.pop()
+                for other in roots:
+                    r = union(r, other)    # other must be a root.
+
+                to_fold.append(r)
+                if v_merged:
+                    break                  # v might have been merged, must do find(v) again
+
+                adj[v][label] = {r}        # safe: union didn't touch adj[v]
+                # no break: adj[v] is unchanged, keep scanning v's other 
+                # labels, if all labels are done without merging v, then v is folded!
+
+        # adj may contain None for absorbed vertices; _relabel skips them.
+        if merged:
+            mapping = self._compact(find)            # resolve stale endpoints, drop None rows, renumber
+            self._touch()
+            return mapping
+        return None
+    
+    def _fold_observed(self) -> None| list[int]:
+        """
+        Fold one identification at a time, notifying the observer.
+
+        Uses the same search order as the original implementation (for
+        each positive label, the first vertex with two outgoing or two
+        incoming edges with that label), so animations are unchanged.
+        Each glue costs O(V + E) on the sparse representation.
+        """
+        mapping = list(range(self.n_verts))
+        folded_any = False
+        while True:
+            fold_found = False
+            self._sync_label_order()
+            for label in list(self._label_order):
+                if label.endswith("^-1"):
+                    continue
+                inverse = inverse_label(label)
+                for vertex in range(self.n_verts):
+                    R = sorted(self._adj[vertex].get(label, ()))
+                    if len(R) > 1:
+                        glue_map = self.glue(
+                            R,
+                            fold_edges=tuple((vertex, x, label) for x in R),
+                            reason="folding",
+                        )
+                        folded_any = True
+                        mapping = [glue_map[v] for v in mapping]
+                        fold_found = True
+                        break
+
+                    R = sorted(self._adj[vertex].get(inverse, ()))
+                    if len(R) > 1:
+                        glue_map = self.glue(
+                            R,
+                            fold_edges=tuple((x, vertex, label) for x in R),
+                            reason="folding",
+                        )
+                        folded_any = True
+                        mapping = [glue_map[v] for v in mapping]
+                        fold_found = True
+                        break
+
+            if not fold_found:
+                if folded_any:
+                    return mapping
+                else:
+                    return None
+
+
     def cut_hairs(self) -> None:
         """
         Remove all hairs from the graph.
-    
+
         A hair is a non-basepoint vertex of valence at most one. When a hair
         is removed, another vertex may become a hair, so the procedure is
         repeated until no hairs remain.
-    
+
         The basepoint is never removed.
-    
+
         Notes
         -----
-        The graph stores inverse edges explicitly. Therefore, examining the
-        outgoing edges for every label also detects edges that are incoming
-        with respect to the corresponding positive label.
-    
+        The graph stores inverse edges explicitly. Therefore, counting the
+        outgoing edges for every label also counts the edges that are
+        incoming with respect to the corresponding positive label.
+
+        Hairs are peeled with a queue and all of them are deleted in a
+        single rebuild, in O(V + E).
+
         This method modifies the graph in place.
         """
-        while True:
-            hair_found = False
-    
-            for vertex in range(self.n_verts):
-                if vertex == self.basepoint:
-                    continue
-    
-                valence = 0
-    
-                for label in self.mat:
-                    valence += np.count_nonzero(
-                        self.mat[label][vertex]
-                    )
-    
-                    if valence > 1:
-                        break
-    
-                if valence <= 1:
-                    self.remove_vertex(vertex)
-                    hair_found = True
-                    break
-    
-            if not hair_found:
-                return
-            
-            
+        valence = [self.degree(v) for v in range(self.n_verts)]
+        removed: set[int] = set()
+        queue = deque(
+            v for v in range(self.n_verts)
+            if v != self.basepoint and valence[v] <= 1
+        )
+
+        while queue:
+            v = queue.popleft()
+            if v in removed:
+                continue
+            removed.add(v)
+            for label, ts in self._adj[v].items():
+                inverse = inverse_label(label)
+                for w in ts:
+                    if w in removed or w == v:
+                        continue
+                    # w loses its edge (w --inverse--> v)
+                    valence[w] -= 1
+                    if w != self.basepoint and valence[w] <= 1:
+                        queue.append(w)
+
+        self._remove_vertices(removed)
+
+
     def is_monochromatic_vertex(self, vertex, G1, G2):
         """
         True exactly when every edge incident to `vertex` is labelled
         by a generator from `G1` (or its inverse).
-    
+
         A vertex with no incident edges is treated as non-monochromatic.
         """
-        generators = set(G1.labels)
-        other_generators = set(G2.labels)
-    
+        other_generators = G2.labels
+
         has_edge = False
-    
-        for label in self.labels:
-            # Check both incoming and outgoing edges.
-            incident = (
-                np.any(self.mat[label][vertex, :]) or
-                np.any(self.mat[label][:, vertex])
-            )
-    
-            if not incident:
+
+        # Inverse edges are stored, so the outgoing edges at `vertex`
+        # describe all its incident edges.
+        for label, ts in self._adj[vertex].items():
+            if not ts:
                 continue
-    
+
             has_edge = True
-    
+
             # label belongs to the other factor
             if label in other_generators:
                 return False
@@ -715,20 +999,20 @@ class Graph:
     ) -> set[int]:
         """
         Return the vertices that are monochromatic with respect to ``G1``.
-    
+
         A vertex is considered ``G1``-monochromatic if every edge incident
         to it is labelled by a generator of ``G1`` or by the inverse of such
         a generator. An isolated vertex is not considered monochromatic.
-    
+
         Parameters
         ----------
         G1 : Graph
             Cayley graph of the factor whose labels determine whether a
             vertex is monochromatic.
-    
+
         G2 : Graph
             Cayley graph of the other factor.
-    
+
         Returns
         -------
         set[int]
@@ -749,13 +1033,17 @@ class Graph:
         Returns
         -------
         set
-            Bichromatic vertices of self contained in component. 
+            Bichromatic vertices of self contained in component.
             If no component given, assumes component is all graph
 
         """
         if component is None:
-            component = {i for i in range(self.n_verts)}
-        return {i for i in component if i not in self.monochromatic_vertices(G1, G2)|self.monochromatic_vertices(G2, G1)}
+            component = range(self.n_verts)
+        return {
+            i for i in component
+            if not self.is_monochromatic_vertex(i, G1, G2)
+            and not self.is_monochromatic_vertex(i, G2, G1)
+        }
 
 
 
@@ -768,7 +1056,7 @@ class Graph:
         list[tuple[int, int, str]],
     ]:
         """
-        Construct a rooted spanning tree of a connected labelled graph. Assumes 
+        Construct a rooted spanning tree of a connected labelled graph. Assumes
         folded graph
 
         Parameters
@@ -798,7 +1086,7 @@ class Graph:
             root = self.basepoint
         if not 0 <= root < self.n_verts:
             raise ValueError("root must be a vertex of the graph")
-        
+
         queue = deque([root])
         parent = {root : None}
         parent_label = {}
@@ -809,10 +1097,7 @@ class Graph:
             for label in self.labels:
                 if v != root and label == inverse_label(parent_label[v]):
                     continue
-                matrix  = self.mat[label]
-                link = np.nonzero(matrix[v])[0]
-                for u in link:
-                    u = int(u)
+                for u in sorted(self._adj[v].get(label, ())):
                     if u in parent:
                         if not label.endswith("^-1"):
                             outside_edges.append((v,u,label))
@@ -822,115 +1107,89 @@ class Graph:
                     queue.append(u)
         return parent, parent_label, outside_edges
 
-    def basepoint_component(self):
-            """
-            Return the connected component of the graph containing the basepoint. Where X is the gens of G.
-        
-  
-        
-            Returns:
-                Graph
-            """
-            generators = set(self.labels)
-        
-            # We only need the positive labels. The inverse edges are already
-            # stored in self.mat.
-            adjacency = {v: set() for v in range(self.n_verts)}
-        
-            for label in generators:
-                matrix = self.mat[label]
-                for u, v in np.argwhere(matrix):
-                    adjacency[u].add(v)
-                    adjacency[v].add(u)
-        
-            seen = set()
-            component = set()
-            stack = [self.basepoint]
-            seen.add(self.basepoint)
-    
-            while stack:
-                v = stack.pop()
-                component.add(v)
-    
-                for w in adjacency[v]:
+    def _component_of(self, start: int, labels: set[str] | None = None) -> set[int]:
+        """Vertices reachable from ``start`` along edges with the given labels."""
+        seen = {start}
+        stack = [start]
+        while stack:
+            v = stack.pop()
+            for label, ts in self._adj[v].items():
+                if labels is not None and label not in labels:
+                    continue
+                for w in ts:
                     if w not in seen:
                         seen.add(w)
                         stack.append(w)
-            vertices = list(component)
-            vertices.sort()
-            N = len(vertices)
-            base_component = Graph(self.labels)
-            base_component.n_verts = N
-            for label in base_component.labels:
-                base_component.mat[label] = self.mat[label][np.ix_(vertices,vertices)]
-            base_component.basepoint = vertices.index(self.basepoint)
+        return seen
+
+    def basepoint_component(self):
+            """
+            Return the connected component of the graph containing the basepoint.
+
+            Returns:
+                Graph
+            """
+            component = self._component_of(self.basepoint)
+            vertices = sorted(component)
+            new_index = {v: i for i, v in enumerate(vertices)}
+
+            base_component = Graph(self.labels, n_verts=len(vertices))
+            base_component._set_adj([
+                {
+                    label: {new_index[w] for w in ts}
+                    for label, ts in self._adj[v].items()
+                    if ts
+                }
+                for v in vertices
+            ])
+            base_component.basepoint = new_index[self.basepoint]
             return base_component
 
-            
+
     def monochromatic_components(self, G: Graph) -> list[dict]:
         """
         Return the connected X-components of the graph. Where X is the gens of G.
-    
+
         generators:
             set/list of positive generators belonging to one factor.
-    
+
         Returns:
             list of sets of vertices. Components consisting of a single
             isolated vertex are not returned.
         """
         generators = set(G.labels)
-    
-        # We only need the positive labels. The inverse edges are already
-        # stored in self.mat.
-        adjacency = {v: set() for v in range(self.n_verts)}
-    
-        for label in generators:
-            if label not in self.mat:
-                continue
-    
-            matrix = self.mat[label]
-    
-            for u, v in np.argwhere(matrix):
-                adjacency[u].add(v)
-                adjacency[v].add(u)
-    
+
         components = []
         seen = set()
-    
+
         for start in range(self.n_verts):
-            if start in seen or not adjacency[start]:
+            if start in seen:
                 continue
-    
-            component = set()
-            stack = [start]
-            seen.add(start)
-    
-            while stack:
-                v = stack.pop()
-                component.add(v)
-    
-                for w in adjacency[v]:
-                    if w not in seen:
-                        seen.add(w)
-                        stack.append(w)
-    
+            if not any(
+                ts for label, ts in self._adj[start].items()
+                if label in generators
+            ):
+                continue
+
+            component = self._component_of(start, generators)
+            seen |= component
             components.append(component)
 
         return components
-    
+
     def is_redundant_component(self, C, G1, G2, A):
         """
         Determine whether the monochromatic component C is redundant
         according to Definition 6.13.
-        
+
         Returns:
             (True/False, factor, K)
         """
-    
+
         components1 = self.monochromatic_components(G1)
         components2 = self.monochromatic_components(G2)
-    
-    
+
+
         # Determine which factor C belongs to.
         if C in components1:
             group = G1
@@ -940,98 +1199,98 @@ class Graph:
             A_elements = set(A.values())
         else:
             raise ValueError("C is not a monochromatic component.")
-    
-    
+
+
         # ------------------------------------------------------------
         # Case 2: at least two monochromatic components.
         # ------------------------------------------------------------
-    
+
         VB = self.bichromatic_vertices(G1, G2, C)
-    
+
         # Definition 6.13(2) starts with theta in VB(C).
         if not VB:
             return False, group, None
-    
+
         theta = next(iter(VB))
-    
+
         K = self.stabilizer(theta, group)
-    
+
         # (i) K <= A
         if not K <= A_elements:
             return False, group, K
-    
+
         # (ii) |VB(C)| = [A : K]
         index = len(A_elements) // len(K)
-    
+
         if len(VB) != index:
             return False, group, K
-    
+
         # (iii) basepoint condition
         if self.basepoint not in C:
             return True, group, K
-    
+
         if self.basepoint in VB and K == {group.basepoint}:
             return True, group, K
-    
+
         return False, group, K
-        
+
     def next_vertex(self, vertex: int, label: str) -> int:
         """
         Follow one directed edge labelled `label`.
-    
+
         Returns None if no such edge exists.
         Raises ValueError if the graph is not well-labelled.
         """
-        if label not in self.mat:
+        if label not in self.labels:
             raise ValueError(f"Unknown label: {label}")
-    
-        targets = np.nonzero(self.mat[label][vertex])[0]
-    
-        if len(targets) == 0:
+
+        targets = self._adj[vertex].get(label)
+
+        if not targets:
             return None
-    
+
         if len(targets) > 1:
             raise ValueError(
                 f"Graph is not well-labelled: vertex {vertex} "
                 f"has multiple outgoing {label}-edges."
                 "Consider folding."
             )
-    
-        return int(targets[0])
-    
+
+        return next(iter(targets))
+
     def read_word(self, start: int, word: list[str]) -> int | None:
         """
         Read a word from `start`. Word must be a list of gen and inverses.
-    
+
         Returns:
             terminal vertex, or None if the path is not defined.
         """
         vertex = start
-    
+
         for label in word:
             vertex = self.next_vertex(vertex, label)
-    
+
             if vertex is None:
                 return None
-    
+
         return vertex
-    
+
     def stabilizer(self, vertex: int,group: Graph) -> set:
         """
-        Return the subgroup of `group` represented by loops at `vertex` in self. 
-    
-        Assumes group is a graph object representing its cayley graph' 
+        Return the subgroup of `group` represented by loops at `vertex` in self.
+
+        Assumes group is a graph object representing its cayley graph'
         Furhthermore, assumes self is already a cover of group!!
         """
         K = set()
         elements = group.get_cosets()
 
-        for g,word in elements.items():    
+        for g,word in elements.items():
             endpoint = self.read_word(vertex, word)
-    
+
             if endpoint == vertex:
                 K.add(g)
-    
+
         return K
     @staticmethod
     def rel_cayley(G,H: dict[int]):
@@ -1040,12 +1299,12 @@ class Graph:
 
         Returns
         Graph object corresponding to Cay(G,H)
-        
-        This works because cayley graph with identifications is still G-based. 
+
+        This works because cayley graph with identifications is still G-based.
         So G-based + (stabilizer = H) + saturated  implies isomorphic to rel cayley graph.
         G-based comes from the fact that if a path p in the cayley graph after identification
-        labels 1, then we can find a path in 
-        original cayley graph with same label that has to be closed. So folding 
+        labels 1, then we can find a path in
+        original cayley graph with same label that has to be closed. So folding
         closes the path p.
 
         """
@@ -1084,30 +1343,56 @@ class Graph:
                 vertex_map[j] = n1 + j - 1
 
         return vertex_map
-    
+
     def Wedge(self,G2,u,v):
         """
-        Does the disjoint union of the two graphs self, G2 and then 
-        identifies the vertex v of self with the first vertex of G2.
-        So basically, the wedge along the vertices v and 0 of self and 
+        Does the disjoint union of the two graphs self, G2 and then
+        identifies the vertex u of self with the vertex v of G2.
+        So basically, the wedge along the vertices u and v of self and
         G2 respectively.  Assumes gens of self and G2 are different
+
+        Without an observer the copy of G2 is written directly into its
+        final position, in O(size of G2). With an observer the disjoint
+        union is built first and then glued, so it can be animated.
+
         Param:
         self,G2 Graph: Graph objects
-            v int: Index of vertex of self 
+            u int: Index of vertex of self
+            v int: Index of vertex of G2
         Output:
             The Graph object corresponding to the mentioned wedge
         """
+        u = int(u)
+        v = int(v)
         if not 0 <= u < self.n_verts:
             raise IndexError("Invalid attachment vertex in self.")
 
         if not 0 <= v < G2.n_verts:
             raise IndexError("Invalid attachment vertex in G2.")
-        
+
+        # Snapshot G2 (it may be self).
+        other_adj = [
+            {label: set(ts) for label, ts in nbrs.items()}
+            for nbrs in G2._adj
+        ]
+        other_labels = set(G2.labels)
+
         vertex_map = self._wedge_vertex_map(
             G2,
             u,
             v,
         )
+
+        if self.observer is None:
+            self._adj.extend({} for _ in range(len(other_adj) - 1))
+            for j, nbrs in enumerate(other_adj):
+                row = self._adj[vertex_map[j]]
+                for label, ts in nbrs.items():
+                    row.setdefault(label, set()).update(vertex_map[t] for t in ts)
+            self.labels |= other_labels
+            self._sync_label_order()
+            self._touch()
+            return
 
         self._notify(
             "before_Wedge",
@@ -1117,17 +1402,15 @@ class Graph:
             vertex_map,
         )
 
-        n1=self.n_verts
-        self.n_verts+= G2.n_verts
-        N = self.n_verts
-        self.labels|=G2.labels
-        for label in self.labels:
-            zero_matrix = np.full((N,N),0, dtype=int)
-            if label in self.mat:
-                zero_matrix[:n1,:n1] = self.mat[label]
-            if label in G2.mat:
-                zero_matrix[n1:,n1:] = G2.mat[label]
-            self.mat[label]=zero_matrix
+        n1 = self.n_verts
+        for nbrs in other_adj:
+            self._adj.append({
+                label: {n1 + t for t in ts}
+                for label, ts in nbrs.items()
+            })
+        self.labels |= other_labels
+        self._sync_label_order()
+        # h()
 
         self._notify(
             "after_wedge_expansion",
@@ -1141,45 +1424,40 @@ class Graph:
         )
 
         self._notify("after_Wedge", G2, u, v, vertex_map)
+
+    def _to_multidigraph(self, positive_only: bool = False) -> nx.MultiDiGraph:
+        H = nx.MultiDiGraph()
+        H.add_nodes_from(range(self.n_verts))
+        H.add_edges_from(
+            (u, v, {"label": label})
+            for u, v, label in self.edges(positive_only=positive_only)
+        )
+        return H
+
     @staticmethod
     def isomorphic_cayley_graphs(G1, G2):
         """
         Check whether two Cayley graphs are identical up to a renumbering
         of vertices.
-    
+
         Parameters
         ----------
         G1, G2 : Graph
-    
+
         Returns
         -------
         bool
         """
         if G1.labels != G2.labels:
             return False
-    
-        H1 = nx.MultiDiGraph()
-        H2 = nx.MultiDiGraph()
-    
-        H1.add_nodes_from(range(G1.n_verts))
-        H2.add_nodes_from(range(G2.n_verts))
-    
-        for label in G1.labels:
-            M = G1.mat[label]
-    
-            for i, j in zip(*M.nonzero()):
-                H1.add_edge(i, j, label=label)
-    
-        for label in G2.labels:
-            M = G2.mat[label]
-    
-            for i, j in zip(*M.nonzero()):
-                H2.add_edge(i, j, label=label)
-    
+
+        H1 = G1._to_multidigraph()
+        H2 = G2._to_multidigraph()
+
         edge_match = nx.algorithms.isomorphism.categorical_multiedge_match(
             "label", None
         )
-    
+
         return nx.is_isomorphic(H1, H2, edge_match=edge_match)
 
     def get_pi1_gen_set(self: Graph, root = None) -> list[list[str]]:
@@ -1188,21 +1466,21 @@ class Graph:
 
         Each returned word has the form ``p_v x p_u^-1``, where ``v --x--> u``
         is an outside edge and ``p_v``, ``p_u`` are tree paths from the root.
-        
+
         Parameters
         ----------
         graph : Graph
         Connected folded inverse graph. Each edge is assumed to have an
         explicitly stored inverse edge.
-        
+
         root : int or None, optional
         Root of the spanning tree. If ``None``, ``graph.basepoint`` is used.
-        
+
         Returns
         -------
         list[list[str]]
 
-        
+
 
         """
         gen_set = []
@@ -1214,24 +1492,10 @@ class Graph:
             pu = tree_word(u,parent,parent_label)
             gen_set.append(pv + [label] + inverse_word(pu))
         return gen_set
-    
+
     def to_networkx(self):
-        G= nx.MultiDiGraph()
-        G.add_nodes_from(range(self.n_verts))
-        # Add one directed edge for each positive label.
-        pos_edges = []
-        for label in self.mat:
-            if label.endswith("^-1"):
-                continue
-            
-            for origin, row in enumerate(self.mat[label]):
-                for end in np.nonzero(row)[0]:
-                    pos_edges.append(
-                        (origin, end, {"label": label})
-                    )
-            
-        G.add_edges_from(pos_edges)
-        return G
+        # One directed edge for each positive label.
+        return self._to_multidigraph(positive_only=True)
 
 
 def product_graph(G1: Graph, G2: Graph) -> Graph:
@@ -1272,33 +1536,29 @@ def product_graph(G1: Graph, G2: Graph) -> Graph:
 
     Notes
     -----
-    This implementation assumes that ``add_edge`` automatically adds the
-    corresponding inverse-labelled edge. Therefore, only one label from
-    each inverse pair is processed explicitly.
+    Runs in time proportional to the number of product edges (plus the
+    number of product vertices), instead of quadratic in the number of
+    product vertices.
     """
     n1 = G1.n_verts
     n2 = G2.n_verts
     N = n1*n2
     common_labels = G1.labels & G2.labels
-    prod = Graph(common_labels, np.array([[ [] for i in range(N) ] for j in range(N)]))
-    for v1 in range(n1):
-        for u1 in range(n2): # add edges (v1,u1) -> (v2, u2) when appropiate
-            v = v1*n2 + u1
-            for label in common_labels:
-                if label.endswith("^-1"):
+    prod = Graph(common_labels, n_verts=N)
+    adj = prod._adj
+    for v1, nbrs1 in enumerate(G1._adj):
+        for label, ts1 in nbrs1.items():
+            if label not in common_labels:
+                continue
+            for u1, nbrs2 in enumerate(G2._adj):
+                ts2 = nbrs2.get(label)
+                if not ts2:
                     continue
-                
-                link1 = np.nonzero(G1.mat[label][v1])[0]
-                link2 = np.nonzero(G2.mat[label][u1])[0]
-                for v2 in link1:
-                    for u2 in link2:
-                        prod.add_edge(v, v2*n2 + u2,label)
+                targets = {w1 * n2 + w2 for w1 in ts1 for w2 in ts2}
+                adj[v1 * n2 + u1][label] = targets
+    prod._touch()
     prod.basepoint = (
     G1.basepoint * n2 + G2.basepoint
     )
 
     return prod
-
-
-
-

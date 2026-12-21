@@ -1086,136 +1086,219 @@ class LiveGraphEngine:
 
         return adjusted
 
-    def _fold_rotation_plan(
-        self,
-        vertices: list[int],
-        fold_edges: list[tuple[int, int, str]],
-    ) -> tuple[int, np.ndarray] | None:
+    def _fold_rotation_plan( 
+        self, 
+        vertices: list[int], 
+        fold_edges: list[tuple[int, int, str]], 
+    ) -> tuple[int, np.ndarray] | None: 
         """
-        Return (pivot_vertex, merge_target) for a fold if all edges share one
-        endpoint outside ``vertices``.  The merge target is chosen on a circle
-        around the pivot to avoid the collapse-to-point behaviour.
+        Return (pivot_vertex, merge_target) for a fold if all edges share one endpoint outside vertices.
+
+        The merge target lies between the vertices being folded,
+        at the minimum distance from the pivot.
         """
         if not fold_edges:
             return None
 
         verts = set(vertices)
-        out_pivots = {u for u, v, _ in fold_edges if v in verts and u not in verts}
-        in_pivots = {v for u, v, _ in fold_edges if u in verts and v not in verts}
 
-        pivot = None
+        out_pivots = {
+            u for u, v, _ in fold_edges
+            if v in verts and u not in verts
+        }
+
+        in_pivots = {
+            v for u, v, _ in fold_edges
+            if u in verts and v not in verts
+        }
+
         if len(out_pivots) == 1:
             pivot = next(iter(out_pivots))
         elif len(in_pivots) == 1:
             pivot = next(iter(in_pivots))
-        if pivot is None or pivot not in self.dots:
+        else:
+            return None
+
+        if pivot not in self.dots:
             return None
 
         pivot_pos = self.dots[pivot].get_center()
+
         radii = []
         angles = []
+
         for v in vertices:
             if v not in self.dots:
                 continue
+
             d = self.dots[v].get_center() - pivot_pos
             r = float(np.linalg.norm(d[:2]))
+
             if r < 1e-6:
                 continue
+
             radii.append(r)
             angles.append(float(np.arctan2(d[1], d[0])))
 
         if not radii:
             return None
 
-        def midpoint_angle(a0: float, a1: float) -> float:
-            delta = (a1 - a0 + np.pi) % (2 * np.pi) - np.pi
-            return a0 + 0.5 * delta
-
-        def largest_gap_angle(angles_blocking: list[float], fallback: float) -> float:
-            if not angles_blocking:
-                return fallback
-            used = sorted(a % (2 * np.pi) for a in angles_blocking)
-            if len(used) == 1:
-                return (used[0] + np.pi) % (2 * np.pi)
-
-            best_gap = -1.0
-            best_i = 0
-            for i, a in enumerate(used):
-                b = used[(i + 1) % len(used)]
-                gap = (b - a) % (2 * np.pi)
-                if gap > best_gap:
-                    best_gap = gap
-                    best_i = i
-            return (used[best_i] + 0.5 * best_gap) % (2 * np.pi)
-
         if len(angles) == 2:
-            # Rotate both edges toward each other: pick the midpoint angle
-            # along the shortest angular path.
             a0, a1 = angles
-            base_target_angle = midpoint_angle(a0, a1)
+            delta = (a1 - a0 + np.pi) % (2 * np.pi) - np.pi
+            target_angle = a0 + delta / 2
+
         else:
             mean_s = float(np.mean(np.sin(angles)))
             mean_c = float(np.mean(np.cos(angles)))
+
             if abs(mean_s) + abs(mean_c) < 1e-8:
-                base_target_angle = angles[0]
+                target_angle = angles[0]
             else:
-                base_target_angle = float(np.arctan2(mean_s, mean_c))
+                target_angle = float(np.arctan2(mean_s, mean_c))
 
-        # Choose the fold direction in the largest free angular gap among
-        # pivot-incident edges not involved in this fold.
-        blocking_angles = []
-        seen_dirs = set()
-        for label in self.graph.mat:
-            if label.endswith("^-1"):
-                continue
+        target_radius = min(radii)
 
-            for w_arr in np.nonzero(self.graph.mat[label][pivot])[0]:
-                w = int(w_arr)
-                if w == pivot or w in verts:
-                    continue
-                if w in self.dots:
-                    p_w = self.dots[w].get_center()
-                elif self.layout.has(w):
-                    p_w = self.layout.get(w)
-                else:
-                    continue
-                d = p_w - pivot_pos
-                if np.linalg.norm(d[:2]) < 1e-9:
-                    continue
-                ang = float(np.arctan2(d[1], d[0]))
-                key = round(ang, 4)
-                if key not in seen_dirs:
-                    seen_dirs.add(key)
-                    blocking_angles.append(ang)
+        target = pivot_pos + target_radius * np.array([
+            np.cos(target_angle),
+            np.sin(target_angle),
+            0.0,
+        ])
 
-            for w_arr in np.nonzero(self.graph.mat[label][:, pivot])[0]:
-                w = int(w_arr)
-                if w == pivot or w in verts:
-                    continue
-                if w in self.dots:
-                    p_w = self.dots[w].get_center()
-                elif self.layout.has(w):
-                    p_w = self.layout.get(w)
-                else:
-                    continue
-                d = p_w - pivot_pos
-                if np.linalg.norm(d[:2]) < 1e-9:
-                    continue
-                ang = float(np.arctan2(d[1], d[0]))
-                key = round(ang, 4)
-                if key not in seen_dirs:
-                    seen_dirs.add(key)
-                    blocking_angles.append(ang)
-
-        target_angle = largest_gap_angle(blocking_angles, base_target_angle)
-
-        # Keep the folded edges from shrinking by using at least the largest
-        # current radius during alignment.
-        target_radius = np.mean(radii)
-        target = pivot_pos + target_radius * np.array(
-            [np.cos(target_angle), np.sin(target_angle), 0.0]
-        )
         return pivot, target
+
+    # def _fold_rotation_plan(
+    #     self,
+    #     vertices: list[int],
+    #     fold_edges: list[tuple[int, int, str]],
+    # ) -> tuple[int, np.ndarray] | None:
+    #     """
+    #     Return (pivot_vertex, merge_target) for a fold if all edges share one
+    #     endpoint outside ``vertices``.  The merge target is chosen on a circle
+    #     around the pivot to avoid the collapse-to-point behaviour.
+    #     """
+    #     if not fold_edges:
+    #         return None
+
+    #     verts = set(vertices)
+    #     out_pivots = {u for u, v, _ in fold_edges if v in verts and u not in verts}
+    #     in_pivots = {v for u, v, _ in fold_edges if u in verts and v not in verts}
+
+    #     pivot = None
+    #     if len(out_pivots) == 1:
+    #         pivot = next(iter(out_pivots))
+    #     elif len(in_pivots) == 1:
+    #         pivot = next(iter(in_pivots))
+    #     if pivot is None or pivot not in self.dots:
+    #         return None
+
+    #     pivot_pos = self.dots[pivot].get_center()
+    #     radii = []
+    #     angles = []
+    #     for v in vertices:
+    #         if v not in self.dots:
+    #             continue
+    #         d = self.dots[v].get_center() - pivot_pos
+    #         r = float(np.linalg.norm(d[:2]))
+    #         if r < 1e-6:
+    #             continue
+    #         radii.append(r)
+    #         angles.append(float(np.arctan2(d[1], d[0])))
+
+    #     if not radii:
+    #         return None
+
+    #     def midpoint_angle(a0: float, a1: float) -> float:
+    #         delta = (a1 - a0 + np.pi) % (2 * np.pi) - np.pi
+    #         return a0 + 0.5 * delta
+
+    #     def largest_gap_angle(angles_blocking: list[float], fallback: float) -> float:
+    #         if not angles_blocking:
+    #             return fallback
+    #         used = sorted(a % (2 * np.pi) for a in angles_blocking)
+    #         if len(used) == 1:
+    #             return (used[0] + np.pi) % (2 * np.pi)
+
+    #         best_gap = -1.0
+    #         best_i = 0
+    #         for i, a in enumerate(used):
+    #             b = used[(i + 1) % len(used)]
+    #             gap = (b - a) % (2 * np.pi)
+    #             if gap > best_gap:
+    #                 best_gap = gap
+    #                 best_i = i
+    #         return (used[best_i] + 0.5 * best_gap) % (2 * np.pi)
+
+    #     if len(angles) == 2:
+    #         # Rotate both edges toward each other: pick the midpoint angle
+    #         # along the shortest angular path.
+    #         a0, a1 = angles
+    #         base_target_angle = midpoint_angle(a0, a1)
+    #     else:
+    #         mean_s = float(np.mean(np.sin(angles)))
+    #         mean_c = float(np.mean(np.cos(angles)))
+    #         if abs(mean_s) + abs(mean_c) < 1e-8:
+    #             base_target_angle = angles[0]
+    #         else:
+    #             base_target_angle = float(np.arctan2(mean_s, mean_c))
+
+    #     # Choose the fold direction in the largest free angular gap among
+    #     # pivot-incident edges not involved in this fold.
+    #     blocking_angles = []
+    #     seen_dirs = set()
+    #     for label in self.graph.mat:
+    #         if label.endswith("^-1"):
+    #             continue
+
+    #         for w_arr in np.nonzero(self.graph.mat[label][pivot])[0]:
+    #             w = int(w_arr)
+    #             if w == pivot or w in verts:
+    #                 continue
+    #             if w in self.dots:
+    #                 p_w = self.dots[w].get_center()
+    #             elif self.layout.has(w):
+    #                 p_w = self.layout.get(w)
+    #             else:
+    #                 continue
+    #             d = p_w - pivot_pos
+    #             if np.linalg.norm(d[:2]) < 1e-9:
+    #                 continue
+    #             ang = float(np.arctan2(d[1], d[0]))
+    #             key = round(ang, 4)
+    #             if key not in seen_dirs:
+    #                 seen_dirs.add(key)
+    #                 blocking_angles.append(ang)
+
+    #         for w_arr in np.nonzero(self.graph.mat[label][:, pivot])[0]:
+    #             w = int(w_arr)
+    #             if w == pivot or w in verts:
+    #                 continue
+    #             if w in self.dots:
+    #                 p_w = self.dots[w].get_center()
+    #             elif self.layout.has(w):
+    #                 p_w = self.layout.get(w)
+    #             else:
+    #                 continue
+    #             d = p_w - pivot_pos
+    #             if np.linalg.norm(d[:2]) < 1e-9:
+    #                 continue
+    #             ang = float(np.arctan2(d[1], d[0]))
+    #             key = round(ang, 4)
+    #             if key not in seen_dirs:
+    #                 seen_dirs.add(key)
+    #                 blocking_angles.append(ang)
+
+    #     target_angle = largest_gap_angle(blocking_angles, base_target_angle)
+
+    #     # Compute the target position on a circle around the pivot, using the
+    #     # minimum radius of the moving vertices to avoid graph getting to big.
+    #     target_radius = np.min(radii)
+    #     target = pivot_pos + target_radius * np.array(
+    #         [np.cos(target_angle), np.sin(target_angle), 0.0]
+    #     )
+    #     return pivot, target
+
+    
 
     def _run_fold_rotation(self, vertices: list[int], pivot: int, target: np.ndarray) -> None:
         """
@@ -2555,7 +2638,7 @@ class TestLiveGraph(MovingCameraScene):
         # Test 2: Add another edge
         # ---------------------------------
 
-        G.add_edge(0, -1, "a")
+        G.add_edge(1, 0, "a")
 
         self.wait(0.5)
 

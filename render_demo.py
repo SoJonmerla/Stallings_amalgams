@@ -56,7 +56,7 @@ class FoldDemo(LiveScene):
         yield lambda e: e.add_edge(1, 2, "b")
         yield lambda e: e.fold()
 
-class CayleyDemo(MovingCameraScene):
+class CayleyDemo1(MovingCameraScene):
 
     def construct(self):
 
@@ -78,6 +78,34 @@ class CayleyDemo(MovingCameraScene):
                 ["a", "a"],
                 ["b", "b", "b"],
                 ["a", "b", "a", "b^-1"],
+            ],
+            observer_factory=install_observer,
+            timeout=30.0,
+        )
+
+        self.wait(1)
+        print(complete)
+
+class CayleyDemo2(MovingCameraScene):
+
+    def construct(self):
+
+        def install_observer(G: Graph) -> None:
+            engine = LiveGraphEngine(
+                self,
+                G,
+                edge_length=1.5,
+                label_policy="none",
+                run_time=0.5,
+
+            )
+
+            engine.install()
+
+        G, complete = get_Cayley(
+            ["a", "b"],
+            [
+                
             ],
             observer_factory=install_observer,
             timeout=30.0,

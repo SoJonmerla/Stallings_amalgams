@@ -230,11 +230,7 @@ def Step5(
         (G.stabilizer(G.basepoint, G2) == {G2.basepoint}
          and G.is_monochromatic_vertex(G.basepoint, G2, G1))
     ):        
-        G.n_verts = 1
-        G.basepoint = 0
-        
-        for label in G.mat:
-            G.mat[label] = np.zeros((1, 1), dtype=int)
+        G.make_trivial()
     return(G)
 
         

@@ -313,7 +313,9 @@ def simplify_presentation(
     -------
     Presentation
         The simplified presentation, with relators in canonical form
-        and only the surviving generators listed.
+        and only the surviving generators listed. Its ``eliminated``
+        field maps every removed generator to a word in the surviving
+        generators that equals it in the group.
     """
     generators = list(P.generators)
     gen_order = {g: i for i, g in enumerate(generators)}
@@ -326,10 +328,15 @@ def simplify_presentation(
             seen[tuple(c)] = c
     relators = list(seen.values())
 
+    # Every generator removed so far -> its value when it was removed. A value
+    # may still use generators that were removed later; resolved at the end.
+    all_eliminations: dict[str, list[str]] = dict(P.eliminated)
+
     for _ in range(max_iterations):
         generators, relators, eliminations = _eliminate_redundant_generators(
             generators, relators
         )
+        all_eliminations.update(eliminations)
 
         relators, changed_26 = _simplify_by_orders(relators)
 
@@ -354,4 +361,41 @@ def simplify_presentation(
         g: w for g, w in P.generator_words.items() if g in generators
     }
 
-    return Presentation(generators, relators, new_generator_words)
+    return Presentation(
+        generators,
+        relators,
+        new_generator_words,
+        _resolve_eliminations(all_eliminations),
+    )
+
+
+def _resolve_eliminations(
+    eliminations: dict[str, list[str]],
+) -> dict[str, list[str]]:
+    """
+    Rewrite the value of every eliminated generator in terms of the
+    generators that were never eliminated.
+
+    A generator is eliminated in terms of the generators surviving at that
+    moment, some of which may be eliminated later (e.g. a = b c, then
+    b = c^2). Substituting recursively gives a = c^3. The recursion ends
+    because each value only uses generators eliminated *after* it.
+    """
+    resolved: dict[str, list[str]] = {}
+
+    def resolve(g: str) -> list[str]:
+        if g not in resolved:
+            word: list[str] = []
+            for letter in eliminations[g]:
+                h, sign = split_letter(letter)
+                if h in eliminations:
+                    value = resolve(h)
+                    word.extend(value if sign == 1 else inverse_word(value))
+                else:
+                    word.append(letter)
+            resolved[g] = free_reduce(word)
+        return resolved[g]
+
+    for g in eliminations:
+        resolve(g)
+    return resolved
