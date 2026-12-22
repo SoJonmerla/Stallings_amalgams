@@ -275,6 +275,23 @@ def semidirect_product(G1: Graph, G2:Graph, action: dict[str, dict[str, list[str
 
             
 
+def _enumeration_relators(generators: list[str], relators: list[list[str]]) -> list[list[str]]:
+    """
+    The relators used to enumerate the Cayley graph of ``<generators | relators>``.
+
+    The presentation is first reduced by :func:`simplify_presentation`.
+    The generators it removed are put back: each one x = w becomes the
+    relator w x^-1, so the result is the Cayley graph with respect to the
+    generators that were passed in. If every generator was removed, the
+    relators are single-edge loops and the enumeration returns the
+    one-vertex graph.
+    """
+    pres = simplify_presentation(Presentation(generators, relators))
+    return pres.relators + [
+        word + [inverse_label(x)] for x, word in pres.eliminated.items()
+    ]
+
+
 def get_Cayley(
     generators: list[str],
     relators: list[list[str]],
@@ -291,9 +308,9 @@ def get_Cayley(
 
     The presentation is first reduced by :func:`simplify_presentation`,
     so redundant generators and relators are removed before the
-    enumeration begins. Removed generators are put back at the end
-    (each as the word it equals), so the result is the Cayley graph with
-    respect to the generators that were passed in.
+    enumeration begins. Each removed generator ``x`` is put back through
+    the relator ``x = w`` (``w`` the word it equals), so the result is the
+    Cayley graph with respect to the generators that were passed in.
 
     Parameters
     ----------
@@ -340,20 +357,9 @@ def get_Cayley(
     """
     deadline = time.monotonic() + timeout
     original_generators = list(generators)
+    relators = _enumeration_relators(generators, relators)
 
-    pres = Presentation(generators,relators)
-    pres = simplify_presentation(pres)
-    generators,relators = pres.generators, pres.relators
-
-    if not generators:
-        # Every generator was eliminated: the group is trivial.
-        G = Graph(original_generators)
-        if observer_factory is not None:
-            observer_factory(G)
-        _add_eliminated_generators(G, pres.eliminated)
-        return G, True
-
-    Gtemp = Graph(generators)
+    Gtemp = Graph(original_generators)
     for r in relators:
         if len(r) == 1: # This should run because we are simplifyng the presentation first, but just in case, we handle the case of a relator of length 1.
             Gtemp.add_edge(0, 0, r[0])
@@ -364,7 +370,7 @@ def get_Cayley(
         Gtemp.add_edge(Gtemp.n_verts-1,0,r[-1])
 
     
-    G = Graph(generators)
+    G = Graph(original_generators)
     if observer_factory is not None:
         observer_factory(G)
     # Initialize the queue with the empty word
@@ -372,8 +378,6 @@ def get_Cayley(
     not_in_queue = set()
     while queue:
         if time.monotonic() > deadline:
-            if _add_eliminated_generators(G, pres.eliminated):
-                G.fold()   # partial graph: the new edges may create folds
             return G, False
         v = queue.popleft()
         not_in_queue.add(v)
@@ -388,30 +392,79 @@ def get_Cayley(
             queue = deque(dict.fromkeys(mapping[i] for i in queue if mapping[i] not in not_in_queue))
             v = mapping[v]
         
-        for label in sorted(G.labels):   # fixed order: reproducible whatever the hash seed
+        for label in sorted(G.labels):   
             if not G.targets(v, label):
                 G.add_edge(v,-1,label)
                 queue.append(G.n_verts-1)
 
-    _add_eliminated_generators(G, pres.eliminated)
     return G, True
 
 
-def _add_eliminated_generators(G: Graph, eliminated: dict[str, list[str]]) -> bool:
-    """
-    Put back the generators removed by simplify_presentation.
 
-    For each eliminated generator ``x`` equal to the word ``w`` in the
-    remaining generators, add the edge ``v --x--> v.w`` at every vertex ``v``
-    where ``w`` can be read. In a complete Cayley graph reading ``w`` is a
-    bijection, so no folds are created. Returns True if any edge was added.
-    """
-    added = False
-    for x, word in eliminated.items():
-        for v in range(G.n_verts):
-            u = G.read_word(v, word)
-            if u is not None:
-                G.add_edge(v, u, x)
-                added = True
-    return added
 
+def get_Cayley_traced(
+    generators: list[str],
+    relators: list[list[str]],
+    timeout: float = 1800.0,
+    observer_factory: Callable[[Graph], None] | None = None,
+) -> tuple[Graph, bool]:
+    """
+    Same result as :func:`get_Cayley`, built in smaller steps.
+
+    Instead of wedging a bouquet of all relator loops at a vertex ``v``,
+    each relator is traced at ``v`` as a closed walk of ``add_edge``
+    calls and folded in before the next relator is traced. Wedging the
+    bouquet and folding gives the same graph, because folding does not
+    depend on the order of the identifications.
+
+    Each walk is announced to the observer (if it has these methods) with
+    ``before_relator(v, word)`` and ``after_relator(v, word)``, so an
+    animation can draw relator walks differently from other edges.
+
+    Returns ``(G, complete)`` as :func:`get_Cayley` does.
+    """
+    deadline = time.monotonic() + timeout
+    relators = _enumeration_relators(generators, relators)
+
+    G = Graph(list(generators))
+    if observer_factory is not None:
+        observer_factory(G)
+
+    queue = deque([0])
+    not_in_queue: set[int] = set()
+
+    def apply(mapping: list[int] | None) -> None:
+        """Renumber the bookkeeping after a fold."""
+        nonlocal queue, not_in_queue, v
+        if mapping is None:
+            return
+        not_in_queue = {mapping[i] for i in not_in_queue}
+        queue = deque(dict.fromkeys(mapping[i] for i in queue if mapping[i] not in not_in_queue))
+        v = mapping[v]
+
+    while queue:
+        if time.monotonic() > deadline:
+            return G, False
+        v = queue.popleft()
+        not_in_queue.add(v)
+
+        for word in relators:
+            n = G.n_verts
+            G._notify("before_relator", v, word)
+            if len(word) == 1:
+                G.add_edge(v, v, word[0])
+            else:
+                G.add_edge(v, -1, word[0])
+                for letter in word[1:-1]:
+                    G.add_edge(G.n_verts - 1, -1, letter)
+                G.add_edge(G.n_verts - 1, v, word[-1])
+            G._notify("after_relator", v, word)
+            queue.extend(range(n, G.n_verts))
+            apply(G.fold(to_fold=[v]))
+
+        for label in sorted(G.labels):
+            if not G.targets(v, label):
+                G.add_edge(v, -1, label)
+                queue.append(G.n_verts - 1)
+
+    return G, True

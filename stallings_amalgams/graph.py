@@ -89,6 +89,17 @@ class GraphObserver(Protocol):
         ) -> None:
             ...
 
+    def before_relator(self, vertex: int, word: list[str]) -> None:
+        """
+        Optional. Called by ``groups.get_Cayley_traced`` before it traces
+        the relator ``word`` as a closed walk of edges starting at ``vertex``.
+        """
+        ...
+
+    def after_relator(self, vertex: int, word: list[str]) -> None:
+        """Optional. Called once the walk of ``word`` is closed (before folding)."""
+        ...
+
 
 class Graph:
     """

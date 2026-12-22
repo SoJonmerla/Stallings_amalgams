@@ -113,3 +113,80 @@ class CayleyDemo2(MovingCameraScene):
 
         self.wait(1)
         print(complete)
+
+# ---------------------------------------------------------------------------
+# Scenes using the relaxing-layout engine (stallings_amalgams/manim_relax.py)
+# ---------------------------------------------------------------------------
+
+from stallings_amalgams.manim_relax import RelaxedGraphEngine
+from stallings_amalgams.groups import get_Cayley_traced
+
+
+def relaxed_cayley(scene: MovingCameraScene, generators, relators, builder=get_Cayley, timeout=30.0, **engine_options):
+    """Animate a Cayley graph construction with RelaxedGraphEngine and let the result settle."""
+    engines = []
+
+    def install_observer(G: Graph) -> None:
+        engine = RelaxedGraphEngine(scene, G, **engine_options)
+        engine.install()
+        engines.append(engine)
+
+    G, complete = builder(generators, relators, observer_factory=install_observer, timeout=timeout)
+    engines[0].settle()
+    scene.wait(1)
+    return G, complete, engines[0]
+
+
+class CayleyRelax1(MovingCameraScene):
+    """Cayley graph of <a, b | a^2, b^3, abab^-1> (Z/6)."""
+
+    def construct(self):
+        relaxed_cayley(self, ["a", "b"], [["a", "a"], ["b", "b", "b"], ["a", "b", "a", "b^-1"]])
+
+
+class CayleyRelaxS3(MovingCameraScene):
+    """Cayley graph of S3 = <a, b | a^2, b^3, abab>."""
+
+    def construct(self):
+        relaxed_cayley(self, ["a", "b"], [["a", "a"], ["b", "b", "b"], ["a", "b", "a", "b"]])
+
+
+class CayleyTraced1(MovingCameraScene):
+    """Z/6 again, tracing each relator as a walk instead of wedging."""
+
+    def construct(self):
+        relaxed_cayley(self, ["a", "b"], [["a", "a"], ["b", "b", "b"], ["a", "b", "a", "b^-1"]],
+                       builder=get_Cayley_traced)
+
+
+class CayleyTracedS3(MovingCameraScene):
+    """S3, tracing each relator as a walk instead of wedging."""
+
+    def construct(self):
+        relaxed_cayley(self, ["a", "b"], [["a", "a"], ["b", "b", "b"], ["a", "b", "a", "b"]],
+                       builder=get_Cayley_traced)
+
+
+class CayleyTracedfree(MovingCameraScene):
+    """S3, tracing each relator as a walk instead of wedging."""
+
+    def construct(self):
+        relaxed_cayley(self, ["a", "b"], [],
+                       builder=get_Cayley_traced, timeout=15.0)
+
+
+class FoldRelax(MovingCameraScene):
+    """Folding that turns edges between the folded vertices into loops."""
+
+    def construct(self):
+        G = Graph(["a", "b"])
+        engine = RelaxedGraphEngine(self, G)
+        engine.install()
+        G.add_edge(0, -1, "a")      # 0 -a-> 1
+        G.add_edge(1, 0, "a")       # 1 -a-> 0   (lens with the first)
+        G.add_edge(0, -1, "b")      # 0 -b-> 2
+        G.add_edge(0, 2, "a")       # 0 -a-> 2   (fold: 1 and 2 merge)
+        G.add_edge(2, 1, "b")       # 2 -b-> 1
+        G.fold()
+        engine.settle()
+        self.wait(1)

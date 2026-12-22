@@ -1545,6 +1545,12 @@ class LiveGraphEngine:
         Smallest angular gap between the proposed arc (u, v, rad) and any
         existing edge incident to u or v, measured at the shared vertex.
 
+        Existing edges are measured with their current curvature (from
+        self.edge_curvatures), not as straight chords.  Otherwise a
+        reverse edge v -> u curved with rad r and a candidate u -> v
+        with rad -r look identical to rad +r, although -r draws the
+        new edge exactly on top of the old one.
+
         * At u: only outgoing edges from u.
         * At v: both outgoing and incoming edges at v.
 
@@ -1564,7 +1570,9 @@ class LiveGraphEngine:
                     continue
                 if w==v and other_label==label: #This avoids comparing the edge to itself.
                     continue
-                other = self._tangent_direction(u, w, 0.0, at=u)
+                other = self._tangent_direction(
+                    u, w, self.edge_curvatures.get((u, w, other_label), 0.0), at=u
+                )
                 gap = float(np.arccos(np.clip(np.dot(dir_u, other), -1.0, 1.0)))
                 min_gap = min(min_gap, gap)
 
@@ -1578,7 +1586,9 @@ class LiveGraphEngine:
                 if w == u:
                     continue
                 
-                other = self._tangent_direction(w, u, 0.0, at=u)
+                other = self._tangent_direction(
+                    w, u, self.edge_curvatures.get((w, u, other_label), 0.0), at=u
+                )
                 gap = float(np.arccos(np.clip(np.dot(dir_u, other), -1.0, 1.0)))
                 min_gap = min(min_gap, gap)
 
@@ -1591,7 +1601,9 @@ class LiveGraphEngine:
                 if w == v:
                     continue
                 
-                other = self._tangent_direction(v, w, 0.0, at=v)
+                other = self._tangent_direction(
+                    v, w, self.edge_curvatures.get((v, w, other_label), 0.0), at=v
+                )
                 gap = float(np.arccos(np.clip(np.dot(dir_v, other), -1.0, 1.0)))
                 min_gap = min(min_gap, gap)
 
@@ -1605,7 +1617,9 @@ class LiveGraphEngine:
                     continue
                 if w==u and other_label==label: #This avoids comparing the edge to itself.
                     continue
-                other = self._tangent_direction(w, v, 0.0, at=v)
+                other = self._tangent_direction(
+                    w, v, self.edge_curvatures.get((w, v, other_label), 0.0), at=v
+                )
                 gap = float(np.arccos(np.clip(np.dot(dir_v, other), -1.0, 1.0)))
                 min_gap = min(min_gap, gap)
 
@@ -1675,6 +1689,10 @@ class LiveGraphEngine:
 
             if abs(new_rad - old_rad) < 1e-6:
                 continue
+
+            # Record immediately so that later edges in this loop (e.g. the
+            # reverse edge of a pair) are evaluated against this new value.
+            self.edge_curvatures[key] = new_rad
 
             edge = self.edges[key]
 
