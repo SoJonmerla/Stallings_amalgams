@@ -275,21 +275,48 @@ def semidirect_product(G1: Graph, G2:Graph, action: dict[str, dict[str, list[str
 
             
 
-def _enumeration_relators(generators: list[str], relators: list[list[str]]) -> list[list[str]]:
+def _enumeration_relators(
+    generators: list[str],
+    relators: list[list[str]],
+) -> tuple[list[list[str]], list[str], dict[str, list[str]]]:
     """
-    The relators used to enumerate the Cayley graph of ``<generators | relators>``.
+    Simplify ``<generators | relators>`` for the enumeration in :func:`get_Cayley`.
 
-    The presentation is first reduced by :func:`simplify_presentation`.
-    The generators it removed are put back: each one x = w becomes the
-    relator w x^-1, so the result is the Cayley graph with respect to the
-    generators that were passed in. If every generator was removed, the
-    relators are single-edge loops and the enumeration returns the
-    one-vertex graph.
+    Returns
+    -------
+    relators : list[list[str]]
+        The relators of the presentation reduced by :func:`simplify_presentation`.
+    labels : list[str]
+        The generators that remain, with their inverses, sorted. The
+        enumeration only adds edges with these labels.
+    eliminated : dict[str, list[str]]
+        Each generator that was removed, mapped to the word in the remaining
+        generators that it equals. Their edges are added at the end by
+        :func:`_add_eliminated_edges`.
     """
     pres = simplify_presentation(Presentation(generators, relators))
-    return pres.relators + [
-        word + [inverse_label(x)] for x, word in pres.eliminated.items()
-    ]
+    labels = sorted(
+        {g for g in pres.generators} | {inverse_label(g) for g in pres.generators}
+    )
+    return pres.relators, labels, pres.eliminated
+
+
+def _add_eliminated_edges(G: Graph, eliminated: dict[str, list[str]]) -> None:
+    """
+    Add the edges of the generators removed by simplify_presentation.
+
+    For each removed generator ``x`` equal to the word ``w``, add the edge
+    ``v --x--> v.w`` at every vertex ``v`` where ``w`` can be read. No fold
+    is needed, even in a partial graph: ``G`` is folded, so ``w`` can be read
+    backwards in only one way and ``v -> v.w`` never sends two vertices to
+    the same place. Every ``w`` uses only remaining generators, so it never
+    reads an edge added here.
+    """
+    for x, word in eliminated.items():
+        for v in range(G.n_verts):
+            u = G.read_word(v, word)
+            if u is not None:
+                G.add_edge(v, u, x)
 
 
 def get_Cayley(
@@ -297,7 +324,7 @@ def get_Cayley(
     relators: list[list[str]],
     timeout : float = 1800.0,
     observer_factory: Callable[[Graph], None] | None = None,
-
+    clock: Callable[[], float] = time.monotonic,
 ) -> tuple[Graph,bool]:
     """
     Attempt to build the Cayley graph of the group presented by
@@ -323,8 +350,15 @@ def get_Cayley(
         labels.
     timeout : float, default=1800.0
         Time budget in seconds. If the enumeration has not terminated
-        within this many seconds of wall-clock time, the function
+        within this many seconds (as measured by ``clock``), the function
         returns the partial graph built so far together with ``False``.
+    observer_factory : callable, optional
+        Called with the new graph before the enumeration starts (e.g. to
+        attach an animation as its observer).
+    clock : callable, default=time.monotonic
+        What ``timeout`` is measured against: wall-clock time by default.
+        An animation should pass its own (animation) time, so that the
+        time spent rendering frames does not count.
 
     Returns
     -------
@@ -355,9 +389,8 @@ def get_Cayley(
     >>> ok
     False
     """
-    deadline = time.monotonic() + timeout
     original_generators = list(generators)
-    relators = _enumeration_relators(generators, relators)
+    relators, labels, eliminated = _enumeration_relators(generators, relators)
 
     Gtemp = Graph(original_generators)
     for r in relators:
@@ -373,11 +406,13 @@ def get_Cayley(
     G = Graph(original_generators)
     if observer_factory is not None:
         observer_factory(G)
+    deadline = clock() + timeout
     # Initialize the queue with the empty word
     queue = deque([0])
     not_in_queue = set()
     while queue:
-        if time.monotonic() > deadline:
+        if clock() > deadline:
+            _add_eliminated_edges(G, eliminated)
             return G, False
         v = queue.popleft()
         not_in_queue.add(v)
@@ -392,11 +427,12 @@ def get_Cayley(
             queue = deque(dict.fromkeys(mapping[i] for i in queue if mapping[i] not in not_in_queue))
             v = mapping[v]
         
-        for label in sorted(G.labels):   
+        for label in labels:   # only the remaining generators; removed ones are added at the end
             if not G.targets(v, label):
                 G.add_edge(v,-1,label)
                 queue.append(G.n_verts-1)
 
+    _add_eliminated_edges(G, eliminated)
     return G, True
 
 
@@ -407,9 +443,15 @@ def get_Cayley_traced(
     relators: list[list[str]],
     timeout: float = 1800.0,
     observer_factory: Callable[[Graph], None] | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> tuple[Graph, bool]:
     """
-    Same result as :func:`get_Cayley`, built in smaller steps.
+    The Cayley graph of ``<generators | relators>``, built in smaller steps. 
+    The result is isomorphic to :func:`get_Cayley`'s (vertex
+    numbers may differ).
+
+    Unlike :func:`get_Cayley`, the presentation is used exactly as given:
+    it is not simplified, so the viewer sees the relators that were passed in.
 
     Instead of wedging a bouquet of all relator loops at a vertex ``v``,
     each relator is traced at ``v`` as a closed walk of ``add_edge``
@@ -421,14 +463,17 @@ def get_Cayley_traced(
     ``before_relator(v, word)`` and ``after_relator(v, word)``, so an
     animation can draw relator walks differently from other edges.
 
-    Returns ``(G, complete)`` as :func:`get_Cayley` does.
+    Returns ``(G, complete)`` as :func:`get_Cayley` does; ``timeout`` and
+    ``clock`` are as there.
     """
-    deadline = time.monotonic() + timeout
-    relators = _enumeration_relators(generators, relators)
+    # The presentation is used exactly as given (no simplification), so the
+    # animation shows the relators the viewer wrote. Empty relators say nothing.
+    relators = [list(r) for r in relators if r]
 
     G = Graph(list(generators))
     if observer_factory is not None:
         observer_factory(G)
+    deadline = clock() + timeout
 
     queue = deque([0])
     not_in_queue: set[int] = set()
@@ -443,7 +488,7 @@ def get_Cayley_traced(
         v = mapping[v]
 
     while queue:
-        if time.monotonic() > deadline:
+        if clock() > deadline:
             return G, False
         v = queue.popleft()
         not_in_queue.add(v)
@@ -460,7 +505,9 @@ def get_Cayley_traced(
                 G.add_edge(G.n_verts - 1, v, word[-1])
             G._notify("after_relator", v, word)
             queue.extend(range(n, G.n_verts))
-            apply(G.fold(to_fold=[v]))
+            # The relator need not be reduced (e.g. b a a^-1 b), so a fold can
+            # start at any vertex of the walk, not only at v.
+            apply(G.fold(to_fold=[v, *range(n, G.n_verts)]))
 
         for label in sorted(G.labels):
             if not G.targets(v, label):

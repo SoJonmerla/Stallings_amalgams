@@ -134,24 +134,6 @@ def widest_gap(angles: Iterable[float], default: float) -> float:
     return a[i] + gaps[i] / 2.0
 
 
-def swing(
-    current: float, target: float, forward: float, rate: float, dt: float, max_speed: float = TAU
-) -> float:
-    """
-    Ease an angle towards ``target``, turning at most ``max_speed``
-    radians per second. When it has to turn by about half a circle (a
-    label changing sides), it turns through ``forward``, so a label goes
-    around the front of the arrow instead of across the edge.
-    """
-    delta = wrap(target - current)
-    if abs(delta) > 0.6 * math.pi:
-        other = delta - math.copysign(TAU, delta)
-        if math.cos(current + other / 2 - forward) > math.cos(current + delta / 2 - forward):
-            delta = other
-    turn = delta * (1.0 - math.exp(-rate * dt))
-    return current + max(-max_speed * dt, min(max_speed * dt, turn))
-
-
 # -- cubic Bezier curves, given as a (4, 2) array of control points --------
 
 def bezier_point(P: np.ndarray, t: float) -> np.ndarray:
@@ -368,6 +350,58 @@ def align(X: np.ndarray, reference: np.ndarray) -> np.ndarray:
     return (X - b) @ (U @ Vt) + a
 
 
+def label_step(
+    labels: np.ndarray,
+    usual: np.ndarray,
+    anchors: np.ndarray,
+    curves: list[np.ndarray],
+    vertices: np.ndarray,
+    gap: float,
+    spacing: float,
+    clearance: float,
+) -> np.ndarray:
+    """
+    One step of stress majorization (the method of the vertex layout)
+    for label positions, on these wished-for distances:
+
+        label i  <->  its usual spot (right of its arrow) = 0          (weakly)
+        label i  <->  its anchor (the arrow of its edge)  = gap
+        label i  <->  any other label                     >= spacing
+        label i  <->  points of its own edge              >= gap
+        label i  <->  other edges and the vertices        >= clearance
+
+    The "at least" terms only act while they are violated, so a label
+    with nothing too near sits at its usual spot. ``curves[i]`` are
+    sample points along the edge of label i. The step moves every label
+    to the weighted average of the spots that would satisfy each of its
+    terms (the SMACOF update); repeated, it settles into a low-stress
+    placement.
+    """
+    X = labels
+    n = len(X)
+    new = np.empty_like(X)
+    for i in range(n):
+        spots, weights = [usual[i]], [1.5]
+
+        def want(points: np.ndarray, distance: float, weight: float, at_least: bool) -> None:
+            away = X[i] - points
+            d = np.linalg.norm(away, axis=1)
+            active = d < distance if at_least else np.ones(len(points), dtype=bool)
+            for point, a, length in zip(points[active], away[active], d[active]):
+                direction = a / length if length > 1e-9 else np.array([1.0, 0.0])
+                spots.append(point + distance * direction)
+                weights.append(weight)
+
+        others = np.concatenate([vertices] + [curves[j] for j in range(n) if j != i])
+        want(anchors[i:i + 1], gap, 1.0, at_least=False)
+        want(np.delete(X, i, axis=0), spacing, 4.0, at_least=True)
+        want(curves[i], gap, 2.0, at_least=True)
+        want(others, clearance, 1.0, at_least=True)
+        w = np.array(weights)[:, None]
+        new[i] = np.sum(w * np.array(spots), axis=0) / np.sum(w)
+    return new
+
+
 @dataclass
 class Fold:
     """
@@ -558,8 +592,8 @@ class EdgeView:
     collapse_side: float = 1.0     # side to bulge to while collapsing, if not bent
 
     # label
-    label_side: float = 1.0        # +1: left of the chord u -> v, -1: right
-    label_angle: float | None = None
+    label_home: np.ndarray | None = None           # usual position, relative to the arrow
+    label_offset: np.ndarray | None = None         # free position (from the arrow), while spread out
 
     # highlight
     glow: float = 0.0              # strength, 0..1
@@ -618,6 +652,9 @@ class RelaxedGraphEngine:
         vertex_radius: float = 0.07,
         stroke_width: float = 3.0,
         font_size: float = 22,
+        label_gap: float = 0.13,         # distance of a label from its edge, in edge lengths
+        label_spacing: float = 0.2,      # labels closer than this are spread out at the end
+        label_clearance: float = 0.16,   # ... and kept this far from other edges and vertices
         show_labels: bool = True,
         edge_colour=GREY,
         label_colours: dict[str, object] | None = None,
@@ -630,9 +667,9 @@ class RelaxedGraphEngine:
         step_time: float = 0.45,         # pause after adding an edge
         grow_time: float = 0.4,          # time to draw an added edge
         min_rel_time: float = 0.6,       # time to trace a relator of length 1 ...
-        max_rel_time: float = 2.0,      # ... rising towards this for long relators
+        max_rel_time: float = 2,      # ... rising towards this for long relators
         relator_hold: float = 0.15,      # the closed loop stays highlighted this long
-        trace_thickness: float = 1.7,    # relator edges are drawn this many times thicker
+        trace_thickness: float = 1.7,    # relator edges are higlighted this many times thicker
         glow_dot_radius: float = 0.07,   # the dot leading a relator walk (0: no dot)
         wedge_time: float = 0.2,         # pause after a wedge appears
         min_fold_time: float = 0.35,     # every fold shows its highlight at least this long
@@ -649,6 +686,9 @@ class RelaxedGraphEngine:
         self.vertex_radius = vertex_radius
         self.stroke_width = stroke_width
         self.font_size = font_size
+        self.label_gap = label_gap * edge_length
+        self.label_spacing = label_spacing * edge_length
+        self.label_clearance = label_clearance * edge_length
         self.show_labels = show_labels
         self.edge_colour = edge_colour
         self.label_colours = dict(label_colours or {})
@@ -685,6 +725,8 @@ class RelaxedGraphEngine:
         self._fold_group: list[int] | None = None              # vertices being folded
         self._fold_start_spread = 1.0
         self._fold_progress = 0.0                              # 0 at the start, 1 when they meet
+        self.spread_labels = False      # labels relax apart (settle turns this on)
+        self._label_speed = 0.0
         self._shapes: dict[tuple, np.ndarray] = {}
         self._time = 0.0
 
@@ -739,13 +781,45 @@ class RelaxedGraphEngine:
         self._tick(0.0)
         self._follow_camera(dt=None)
 
+    @property
+    def time(self) -> float:
+        """Seconds of animation since ``install`` (rendering time does not count)."""
+        return self._time
+
     def settle(self, max_time: float = 4.0, tolerance: float = 0.02, untangle: bool = True) -> None:
-        """Let the drawing relax until it is (almost) at rest, untangling it if that helps."""
+        """
+        Let the drawing relax until it is (almost) at rest, untangling it if
+        that helps. Meanwhile the labels spread out (see ``label_step``),
+        so that at the end no two are too close.
+        """
+        self.spread_labels = self.show_labels
         self.scene.wait(0.2)
         self.scene.wait_until(lambda: self._at_rest(tolerance), max_time=max_time)
         if untangle and self.untangle():
             self.scene.wait(0.2)
             self.scene.wait_until(lambda: self.layout.speed < tolerance, max_time=max_time)
+        if self.spread_labels:
+            self.scene.wait_until(lambda: self._label_speed < 0.05 * self.L, max_time=2.0)
+
+    def _label_targets(self) -> dict[int, np.ndarray]:
+        """Where each label wants to be (relative to its arrow), one label_step on."""
+        shown = [e for e in self.edges
+                 if e.text is not None and not e.dying and e.grow >= 1.0 and e.label_home is not None]
+        if not shown:
+            return {}
+        anchors = np.array([bezier_point(e.controls, 0.5) for e in shown])
+        labels = anchors + np.array([self._label_offset(e) for e in shown])
+        usual = anchors + np.array([e.label_home for e in shown])
+        along = np.append(np.linspace(0.05, 0.95, 10), 0.5)      # 0.5: the arrow
+        curves = [np.array([bezier_point(e.controls, t) for t in along]) for e in shown]
+        vertices = np.array([self.layout.pos[v] for v in self.vertices])
+        targets = label_step(labels, usual, anchors, curves, vertices,
+                             self.label_gap, self.label_spacing, self.label_clearance)
+        return {id(e): spot - anchor for e, spot, anchor in zip(shown, targets, anchors)}
+
+    def _label_offset(self, e: EdgeView) -> np.ndarray:
+        """Where the label of ``e`` is drawn, relative to its arrow."""
+        return e.label_offset if e.label_offset is not None else e.label_home
 
     def _at_rest(self, tolerance: float) -> bool:
         """Vertices (almost) still, and no edge still fading or merging."""
@@ -841,8 +915,7 @@ class RelaxedGraphEngine:
         Time to trace a relator of the given length:
             y = a - 1 / (x - (1 - 1 / (a - b))),
         with a = max_rel_time, b = min_rel_time. It equals b for a single
-        edge and rises towards a as relators get longer, so each edge of a
-        long relator is drawn faster.
+        edge and converges towards a as relators get longer, so long relators dont take too long.
         """
         a, b = self.max_rel_time, self.min_rel_time
         return a - 1.0 / (max(length, 1) - (1.0 - 1.0 / (a - b)))
@@ -1020,6 +1093,7 @@ class RelaxedGraphEngine:
         """Bring the views in line with the graph; return the edges created."""
         self._sync_vertices()
         created = self._sync_edges(appear)
+        self.spread_labels = False   # the graph changed: labels go back to their usual place
         self._distances_dirty = True
         return created
 
@@ -1221,34 +1295,35 @@ class RelaxedGraphEngine:
         c1, c2 = chord_controls(p, q, offset)
         if e.collapsing:
             # Blend from the chord into a loop as the endpoints meet.
-            loopness = smoothstep(1.0 - length / (0.9 * self.L))
+            loopness = self._loopness(e)
             l1, l2 = loop_controls(p, q, e.loop_angle, self.loop_reach, self.loop_spread)
             c1 = (1 - loopness) * c1 + loopness * l1
             c2 = (1 - loopness) * c2 + loopness * l2
         return np.array([p, c1, c2, q])
 
-    def _label_direction(self, e: EdgeView, centroid: np.ndarray) -> float:
-        """
-        Direction (from the middle of the edge) the label should sit in:
-        outside a loop or a bent edge; for a straight edge, the side facing
-        away from the centre of the drawing (with some hysteresis, so it
-        does not keep switching).
-        """
+    def _loopness(self, e: EdgeView) -> float:
+        """How far an edge has turned into a loop: 0 for a normal edge, 1 for a loop."""
         if e.is_loop:
-            return e.loop_angle
-        p, q = self.layout.pos[e.u], self.layout.pos[e.v]
-        chord = q - p
-        if e.collapsing and np.linalg.norm(chord) < 0.2 * self.L:
-            return e.loop_angle
-        bulge = (1.0 if e.u < e.v else -1.0) * e.bend
-        normal = normalized(left_normal(chord))
-        if abs(bulge) > 1e-3:
-            e.label_side = math.copysign(1.0, bulge)
-        else:
-            outward = float(np.dot(normal, (p + q) / 2 - centroid))
-            if abs(outward) > 0.1 * self.L:
-                e.label_side = math.copysign(1.0, outward)
-        return angle_of(e.label_side * normal)
+            return 1.0
+        if not e.collapsing:
+            return 0.0
+        length = float(np.linalg.norm(self.layout.pos[e.v] - self.layout.pos[e.u]))
+        return smoothstep(1.0 - length / (0.9 * self.L))
+
+    def _label_home(self, e: EdgeView) -> np.ndarray:
+        """
+        Where the label of ``e`` usually sits, relative to its arrow: to the
+        right of the edge (walking u -> v, at the arrow), whether the edge
+        is straight or bent, so bending never moves it to the other side.
+        A loop's label sits outside it, beyond its tip. For a loop that
+        runs anticlockwise that is its right side anyway; for a clockwise
+        one, the label crosses over in a straight line while the edge
+        collapses into the loop, arriving as the loop is complete.
+        """
+        right = -left_normal(normalized(bezier_tangent(e.controls, 0.5)))
+        outside = unit(e.loop_angle)
+        loopness = self._loopness(e)
+        return self.label_gap * ((1.0 - loopness) * right + loopness * outside)
 
     # ------------------------------------------------------------------
     # The clock
@@ -1368,15 +1443,29 @@ class RelaxedGraphEngine:
                 torque += math.sin(x) * math.exp(focus * (math.cos(x) - 1.0))
             e.loop_angle += rate * dt * torque
 
-    def _animate_labels(self, dt: float) -> None:
-        centroid = self._centroid()
+    def _animate_labels(self, dt: float, rate: float = 6.0) -> None:
         for e in self.edges:
-            target = self._label_direction(e, centroid)
-            if e.label_angle is None:      # a new label starts where it belongs
-                e.label_angle = target
-                continue
-            forward = angle_of(bezier_tangent(e.controls, 0.5))
-            e.label_angle = swing(e.label_angle, target, forward, 8.0, dt)
+            e.label_home = self._label_home(e)
+
+        # While spreading, every label moves towards where one step of
+        # label_step wants it (repeated each frame, this relaxes like the
+        # vertex layout). Otherwise a label that was spread out glides
+        # back to its usual spot.
+        targets = self._label_targets() if self.spread_labels and dt > 0 else {}
+        speed = 0.0
+        for e in self.edges:
+            usual = e.label_home
+            current = e.label_offset if e.label_offset is not None else usual
+            target = targets.get(id(e))
+            if target is not None:
+                e.label_offset = approach(current, target, rate, dt)
+            elif e.label_offset is not None:
+                e.label_offset = approach(current, usual, rate, dt)
+                if np.linalg.norm(e.label_offset - usual) < 0.01 * self.L:
+                    e.label_offset = None
+            if dt > 0 and e.label_offset is not None:
+                speed = max(speed, float(np.linalg.norm(e.label_offset - current)) / dt)
+        self._label_speed = speed
 
     def _draw(self) -> None:
         basepoint = self.vids[self.graph.basepoint] if self.graph.basepoint < len(self.vids) else None
@@ -1428,7 +1517,7 @@ class RelaxedGraphEngine:
 
             if e.text is not None:
                 middle = bezier_point(P, 0.5)
-                e.text.move_to(to3d(middle + 0.22 * self.L * unit(e.label_angle)))
+                e.text.move_to(to3d(middle + self._label_offset(e)))
                 e.text.set_fill(
                     self._label_colour(e.label),
                     opacity=visible * smoothstep((e.grow - 0.6) / 0.4),

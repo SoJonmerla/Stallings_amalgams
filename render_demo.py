@@ -122,8 +122,13 @@ from stallings_amalgams.manim_relax import RelaxedGraphEngine
 from stallings_amalgams.groups import get_Cayley_traced
 
 
-def relaxed_cayley(scene: MovingCameraScene, generators, relators, builder=get_Cayley, timeout=30.0, **engine_options):
-    """Animate a Cayley graph construction with RelaxedGraphEngine and let the result settle."""
+def relaxed_cayley(scene: MovingCameraScene, generators, relators, builder=get_Cayley, timeout=300.0, **engine_options):
+    """
+    Animate a Cayley graph construction with RelaxedGraphEngine and let the
+    result settle. ``timeout`` is in seconds of animation (not of rendering),
+    so where an infinite group's construction stops does not depend on how
+    fast the frames are rendered.
+    """
     engines = []
 
     def install_observer(G: Graph) -> None:
@@ -131,9 +136,15 @@ def relaxed_cayley(scene: MovingCameraScene, generators, relators, builder=get_C
         engine.install()
         engines.append(engine)
 
-    G, complete = builder(generators, relators, observer_factory=install_observer, timeout=timeout)
+    def animation_time() -> float:
+        return engines[0].time if engines else 0.0
+
+    G, complete = builder(generators, relators, observer_factory=install_observer,
+                          timeout=timeout, clock=animation_time)
+    if not complete:
+        print(f"relaxed_cayley: stopped after {timeout} s of animation; the graph is not complete")
     engines[0].settle()
-    scene.wait(1)
+    scene.wait(2)
     return G, complete, engines[0]
 
 

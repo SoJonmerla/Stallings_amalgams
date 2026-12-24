@@ -6,7 +6,7 @@ Created on Tue Sep  8 15:57:20 2026
 """
 
 from stallings_amalgams import Graph, get_red_precover,create_D2n,create_Cn,visualize,product_graph, intersection, get_Cayley,semidirect_product
-from stallings_amalgams.groups import direct_product
+from stallings_amalgams.groups import direct_product, get_Cayley_traced
 import copy
 import random
 import numpy as np
@@ -241,7 +241,7 @@ def _with_time_budget(build, default_timeout=10):
 
 # Every get_Cayley test runs once per builder in this list. Add
 # _with_time_budget(get_Cayley_fast) here once it exists again (phase 2).
-CAYLEY_BUILDERS = [_with_time_budget(get_Cayley)]
+CAYLEY_BUILDERS = [_with_time_budget(get_Cayley), _with_time_budget(get_Cayley_traced)]
 
 
 def commutator(x, y):
@@ -474,6 +474,28 @@ def test_get_cayley_keeps_chained_eliminations(build):
     assert G.n_verts == 5
     assert_is_cayley_graph(G)
     assert Graph.isomorphic_cayley_graphs(G, expected)
+
+
+@pytest.mark.parametrize("build", CAYLEY_BUILDERS)
+def test_get_cayley_timeout_keeps_all_labels(build):
+    # F2 written as <a, b, c | c = ab>: infinite, and c is removed by simplification
+    G, complete = build(["a", "b", "c"], [["c^-1", "a", "b"]], timeout=0.5)
+    assert not complete
+    assert G.labels == {"a", "a^-1", "b", "b^-1", "c", "c^-1"}
+    assert_is_folded(G)
+
+
+def test_get_cayley_traced_unreduced_relators():
+    # D_8 with b^2 written as b a a^-1 b and a^4 written as a^-1 a^4 a:
+    G, complete = get_Cayley_traced(
+        ["a", "b"],
+        [["a^-1"] + ["a"] * 4 + ["a"], ["b", "a", "a^-1", "b"], ["a", "b", "a", "b"]],
+        timeout=10,
+    )
+    assert complete
+    assert G.n_verts == 8
+    assert_is_cayley_graph(G)
+    assert Graph.isomorphic_cayley_graphs(G, create_D2n(4))
 
 
 @pytest.mark.parametrize("build", CAYLEY_BUILDERS)
