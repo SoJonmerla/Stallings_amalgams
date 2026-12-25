@@ -20,6 +20,9 @@ dependencies = [
 test = [
     "pytest",
 ]
+manim = [
+    "manim>=0.18",
+]
 
 [tool.setuptools]
 packages = ["stallings_amalgams"]

@@ -9,20 +9,10 @@ __pycache__/
 venv/
 
 # ============================================================
-# Manim generated/cache files
+# Manim output (renders, partial clips, caches, logs). Videos
+# meant to be kept are copied into docs/.
 # ============================================================
-
-# Cached SVGs generated from Text / Tex
-media/texts/
-
-# Partial video clips used during rendering
-media/videos/**/partial_movie_files/
-
-# Manim log files
-media/logs/
-
-# Generated still-image output
-media/images/
+media/
 
 
 .ipynb_checkpoints/

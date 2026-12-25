@@ -1,133 +1,40 @@
 """
-Render with:
+Animations of Cayley graph constructions (stallings_amalgams/manim_relax.py).
 
-    manim -pql render_demo.py GrowDemo
-    manim -pql render_demo.py FoldDemo
+From Python, render any presentation:
 
--p opens the video when done. -q l is low quality (fast).
-Use -qm or -qh for higher quality once the animation looks right.
+    from render_demo import render_presentation
+    render_presentation(["a", "b"], [["a", "a"], ["b", "b", "b"]], name="Z2_Z3")
+
+Or render one of the scenes below with the manim command line:
+
+    manim -pql render_demo.py CayleyTraced1
+
+-p opens the video when done; -ql is low quality (fast), -qm / -qh are
+higher quality. Running this file (python render_demo.py) renders the
+videos in docs/.
 """
 
-from manim import MovingCameraScene
+import shutil
+from pathlib import Path
 
-from stallings_amalgams.manim_live import LiveGraphEngine, LiveScene
-from stallings_amalgams.groups import get_Cayley
+from manim import MovingCameraScene, tempconfig
+
 from stallings_amalgams.graph import Graph
-class GrowDemo(LiveScene):
-    """Grow the Cayley graph of Z/2 * Z/3 step by step."""
-
-    initial_labels = ["a", "b"]
-    label_policy = "none"
-    edge_length = 1.5
-
-    def steps(self, engine):
-        # Each yield is one animation step.
-
-        # Add an a-edge from the basepoint.
-        yield lambda e: e.add_edge(0, -1, "a")
-        yield lambda e: e.add_edge(1, 0, "a")
-
-        # Add a b-edge from the basepoint.
-        yield lambda e: e.add_edge(0, -1, "b")
-
-        # Close the a-cycle: from vertex 1 back to vertex 0.
-        yield lambda e: e.add_edge(1, 0, "a")
-
-        # Close the b-cycle: three b-edges, forming a triangle.
-        yield lambda e: e.add_edge(2, -1, "b")
-        yield lambda e: e.add_edge(3, 0, "b")
-
-        # Fold any remaining parallel edges.
-        yield lambda e: e.fold()
-
-
-class FoldDemo(LiveScene):
-    """Build a small graph, then animate the folding."""
-
-    initial_labels = ["a", "b"]
-    label_policy = "none"
-    edge_length = 1.5
-
-    def steps(self, engine):
-        # Build a small graph with structure to fold.
-        yield lambda e: e.add_edge(0, -1, "a")
-        yield lambda e: e.add_edge(0, -1, "a")   # parallel a-edge, will fold
-        yield lambda e: e.add_edge(0, -1, "b")
-        yield lambda e: e.add_edge(1, 2, "b")
-        yield lambda e: e.fold()
-
-class CayleyDemo1(MovingCameraScene):
-
-    def construct(self):
-
-        def install_observer(G: Graph) -> None:
-            engine = LiveGraphEngine(
-                self,
-                G,
-                edge_length=1.5,
-                label_policy="none",
-                run_time=0.5,
-
-            )
-
-            engine.install()
-
-        G, complete = get_Cayley(
-            ["a", "b"],
-            [
-                ["a", "a"],
-                ["b", "b", "b"],
-                ["a", "b", "a", "b^-1"],
-            ],
-            observer_factory=install_observer,
-            timeout=30.0,
-        )
-
-        self.wait(1)
-        print(complete)
-
-class CayleyDemo2(MovingCameraScene):
-
-    def construct(self):
-
-        def install_observer(G: Graph) -> None:
-            engine = LiveGraphEngine(
-                self,
-                G,
-                edge_length=1.5,
-                label_policy="none",
-                run_time=0.5,
-
-            )
-
-            engine.install()
-
-        G, complete = get_Cayley(
-            ["a", "b"],
-            [
-                
-            ],
-            observer_factory=install_observer,
-            timeout=30.0,
-        )
-
-        self.wait(1)
-        print(complete)
-
-# ---------------------------------------------------------------------------
-# Scenes using the relaxing-layout engine (stallings_amalgams/manim_relax.py)
-# ---------------------------------------------------------------------------
-
-from stallings_amalgams.manim_relax import RelaxedGraphEngine
 from stallings_amalgams.groups import get_Cayley_traced
+from stallings_amalgams.manim_relax import RelaxedGraphEngine
+from stallings_amalgams.presentation import Presentation
+
+HERE = Path(__file__).resolve().parent
 
 
-def relaxed_cayley(scene: MovingCameraScene, generators, relators, builder=get_Cayley, timeout=300.0, **engine_options):
+def relaxed_cayley(scene: MovingCameraScene, generators, relators, builder=get_Cayley_traced,
+                   timeout=300.0, **engine_options):
     """
-    Animate a Cayley graph construction with RelaxedGraphEngine and let the
-    result settle. ``timeout`` is in seconds of animation (not of rendering),
-    so where an infinite group's construction stops does not depend on how
-    fast the frames are rendered.
+    Animate a Cayley graph construction with RelaxedGraphEngine in ``scene``
+    and let the result settle. ``timeout`` is in seconds of animation (not of
+    rendering), so where an infinite group's construction stops does not
+    depend on how fast the frames are rendered.
     """
     engines = []
 
@@ -148,56 +55,94 @@ def relaxed_cayley(scene: MovingCameraScene, generators, relators, builder=get_C
     return G, complete, engines[0]
 
 
-class CayleyRelax1(MovingCameraScene):
-    """Cayley graph of <a, b | a^2, b^3, abab^-1> (Z/6)."""
+def render_presentation(
+    presentation: Presentation | list[str],
+    relators: list[list[str]] | None = None,
+    *,
+    name: str = "Cayley",
+    output: str | Path | None = None,
+    quality: str = "medium_quality",
+    timeout: float = 60.0,
+    preview: bool = False,
+    **engine_options,
+) -> Path:
+    """
+    Render a video of the Cayley graph of a presentation being built with
+    ``get_Cayley_traced``, and return the path of the video.
 
-    def construct(self):
-        relaxed_cayley(self, ["a", "b"], [["a", "a"], ["b", "b", "b"], ["a", "b", "a", "b^-1"]])
+    Parameters
+    ----------
+    presentation : Presentation or list[str]
+        A ``Presentation``, or just its generators (then pass ``relators``).
+    relators : list[list[str]], optional
+        The relators, when ``presentation`` is a list of generators.
+    name : str
+        Name of the video file (without extension).
+    output : str or Path, optional
+        Where to copy the finished video (e.g. ``"docs/Z6.mp4"``). Without
+        it, the video stays in ``media/`` next to this file.
+    quality : str
+        Manim quality: "low_quality", "medium_quality", "high_quality", ...
+    timeout : float
+        Seconds of animation after which the construction stops; this is
+        what ends the video for an infinite group.
+    preview : bool
+        Open the video when it is done.
+    **engine_options
+        Passed to ``RelaxedGraphEngine`` (e.g. ``edge_length``, ``fold_stillness``).
+
+    Examples
+    --------
+    >>> render_presentation(["a", "b"], [["a", "a"], ["b", "b", "b"], ["a", "b", "a", "b^-1"]],
+    ...                     name="Z6", output="docs/Z6.mp4")
+    """
+    if isinstance(presentation, Presentation):
+        generators, relators = presentation.generators, presentation.relators
+    else:
+        generators, relators = presentation, relators or []
+
+    class CayleyScene(MovingCameraScene):
+        def construct(self):
+            relaxed_cayley(self, generators, relators, timeout=timeout, **engine_options)
+
+    settings = {"quality": quality, "media_dir": str(HERE / "media"),
+                "output_file": name, "preview": preview}
+    with tempconfig(settings):
+        scene = CayleyScene()
+        scene.render()
+        video = Path(scene.renderer.file_writer.movie_file_path)
+
+    if output is not None:
+        output = Path(output)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(video, output)
+        return output
+    return video
 
 
-class CayleyRelaxS3(MovingCameraScene):
-    """Cayley graph of S3 = <a, b | a^2, b^3, abab>."""
+# ---------------------------------------------------------------------------
+# Scenes for the manim command line
+# ---------------------------------------------------------------------------
 
-    def construct(self):
-        relaxed_cayley(self, ["a", "b"], [["a", "a"], ["b", "b", "b"], ["a", "b", "a", "b"]])
+Z6 = (["a", "b"], [["a", "a"], ["b", "b", "b"], ["a", "b", "a", "b^-1"]])
+FREE = (["a", "b"], [])
 
 
 class CayleyTraced1(MovingCameraScene):
-    """Z/6 again, tracing each relator as a walk instead of wedging."""
+    """Cayley graph of Z/6 = <a, b | a^2, b^3, abab^-1>, tracing each relator as a walk."""
 
     def construct(self):
-        relaxed_cayley(self, ["a", "b"], [["a", "a"], ["b", "b", "b"], ["a", "b", "a", "b^-1"]],
-                       builder=get_Cayley_traced)
-
-
-class CayleyTracedS3(MovingCameraScene):
-    """S3, tracing each relator as a walk instead of wedging."""
-
-    def construct(self):
-        relaxed_cayley(self, ["a", "b"], [["a", "a"], ["b", "b", "b"], ["a", "b", "a", "b"]],
-                       builder=get_Cayley_traced)
+        relaxed_cayley(self, *Z6)
 
 
 class CayleyTracedfree(MovingCameraScene):
-    """S3, tracing each relator as a walk instead of wedging."""
+    """The free group on a and b: its (infinite) Cayley graph, grown for 15 s."""
 
     def construct(self):
-        relaxed_cayley(self, ["a", "b"], [],
-                       builder=get_Cayley_traced, timeout=15.0)
+        relaxed_cayley(self, *FREE, timeout=15.0)
 
 
-class FoldRelax(MovingCameraScene):
-    """Folding that turns edges between the folded vertices into loops."""
-
-    def construct(self):
-        G = Graph(["a", "b"])
-        engine = RelaxedGraphEngine(self, G)
-        engine.install()
-        G.add_edge(0, -1, "a")      # 0 -a-> 1
-        G.add_edge(1, 0, "a")       # 1 -a-> 0   (lens with the first)
-        G.add_edge(0, -1, "b")      # 0 -b-> 2
-        G.add_edge(0, 2, "a")       # 0 -a-> 2   (fold: 1 and 2 merge)
-        G.add_edge(2, 1, "b")       # 2 -b-> 1
-        G.fold()
-        engine.settle()
-        self.wait(1)
+if __name__ == "__main__":
+    render_presentation(*Z6, name="CayleyTraced1", output=HERE / "docs" / "CayleyTraced1.mp4")
+    render_presentation(*FREE, name="CayleyTracedfree", timeout=15.0,
+                        output=HERE / "docs" / "CayleyTracedfree.mp4")
