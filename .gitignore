@@ -9,7 +9,7 @@ __pycache__/
 venv/
 
 # ============================================================
-# Manim output (renders, partial clips, caches, logs). Videos
+# Manim output. Videos
 # meant to be kept are copied into docs/.
 # ============================================================
 media/

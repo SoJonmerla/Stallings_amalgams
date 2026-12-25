@@ -12,10 +12,11 @@ Or render one of the scenes below with the manim command line:
 
 -p opens the video when done; -ql is low quality (fast), -qm / -qh are
 higher quality. Running this file (python render_demo.py) renders the
-videos in docs/.
+animations and makes the GIFs in docs/ used by the Readme (needs ffmpeg).
 """
 
 import shutil
+import subprocess
 from pathlib import Path
 
 from manim import MovingCameraScene, tempconfig
@@ -120,6 +121,41 @@ def render_presentation(
     return video
 
 
+def make_gif(
+    video: str | Path,
+    gif: str | Path,
+    *,
+    start: float = 0.0,
+    end: float | None = None,
+    length: float = 5.0,
+    width: int = 720,
+    fps: int = 25,
+) -> Path:
+    """
+    Make a fast-forwarded GIF of ``video`` from ``start`` to ``end`` seconds
+    (default: the end of the video), lasting ``length`` seconds. Uses
+    ffmpeg with a palette computed for the clip, so colours stay clean.
+    """
+    video, gif = Path(video), Path(gif)
+    if end is None:
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(video)],
+            capture_output=True, text=True, check=True,
+        )
+        end = float(probe.stdout)
+    speed = (end - start) / length
+    clip = f"setpts=PTS/{speed},fps={fps},scale={width}:-1:flags=lanczos"
+    gif.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-ss", str(start), "-t", str(end - start), "-i", str(video),
+         "-filter_complex",
+         f"[0:v]{clip},split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a",
+         str(gif)],
+        check=True,
+    )
+    return gif
+
+
 # ---------------------------------------------------------------------------
 # Scenes for the manim command line
 # ---------------------------------------------------------------------------
@@ -136,13 +172,16 @@ class CayleyTraced1(MovingCameraScene):
 
 
 class CayleyTracedfree(MovingCameraScene):
-    """The free group on a and b: its (infinite) Cayley graph, grown for 15 s."""
+    """The free group on a and b: its (infinite) Cayley graph, grown for 40 s."""
 
     def construct(self):
-        relaxed_cayley(self, *FREE, timeout=15.0)
+        relaxed_cayley(self, *FREE, timeout=40.0)
 
 
 if __name__ == "__main__":
-    render_presentation(*Z6, name="CayleyTraced1", output=HERE / "docs" / "CayleyTraced1.mp4")
-    render_presentation(*FREE, name="CayleyTracedfree", timeout=15.0,
-                        output=HERE / "docs" / "CayleyTracedfree.mp4")
+    # The GIFs in the Readme: the first 11 s of Z6 in 5 s, and the free
+    # group grown for 40 s, shown in 10 s.
+    z6 = render_presentation(*Z6, name="CayleyTraced1", quality="high_quality")
+    make_gif(z6, HERE / "docs" / "CayleyTraced1.gif", end=11.0, length=5.0)
+    free = render_presentation(*FREE, name="CayleyTracedfree", quality="high_quality", timeout=40.0)
+    make_gif(free, HERE / "docs" / "CayleyTracedfree.gif", length=10.0)
